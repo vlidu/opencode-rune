@@ -88,9 +88,10 @@ const RAW_ROW_NEXT = Object.freeze({
     role: "button",
     w: "full",
     h: 31,
-    px: 13,
+    px: 12, // ui.frame's border takes layout room: 1 pt border + 12 pt padding = 13 pt inset
     gap: 8,
     align: "center",
+    direction: "row",
     border: "border-base",
     borderSides: [0, 1, 1, 1],
     fill: "bg-base",
@@ -373,7 +374,7 @@ function rawMessages(env, view, sid, raws, generation, exporting, look) {
         const first = i === 0;
         const last = i === raws.length - 1;
         const created = m.created;
-        const header = ui.row(
+        const header = (first ? ui.row : ui.frame)(
             first ? RAW_ROW : RAW_ROW_NEXT,
             {
                 key: `raw-${id}`,
