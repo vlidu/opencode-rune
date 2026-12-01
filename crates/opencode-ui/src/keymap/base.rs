@@ -162,7 +162,7 @@ static TABLE: LazyLock<[Keybind; 17]> = LazyLock::new(|| {
         Keybind::new("mod+u"),
         Keybind::new("mod+o"),
         Keybind::new("mod+'"),
-        Keybind::new("mod+."),
+        Keybind::new("shift+tab"),
         Keybind::new("mod+shift+."),
         Keybind::new("mod+shift+d"),
         // ⌘= is the unshifted key; ⌘+ is the same key with Shift, or the keypad's.

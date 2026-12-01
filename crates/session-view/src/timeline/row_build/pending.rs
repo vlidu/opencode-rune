@@ -107,6 +107,7 @@ impl RowSpec {
         } else {
             ((0, 0), false)
         };
+        let agent = parts::prompt_agent(t, Some(message));
         let ver = (
             cx.base,
             id.as_str(),
@@ -116,10 +117,11 @@ impl RowSpec {
             [pf.fold.viewport.to_bits(), top.to_bits()],
             (s.user_status_version(id), md_aux),
             (turn, more),
+            agent.as_deref(),
         );
         Some(self.memo_row(p, shell, ver, || {
             let run = Place { above, below, top, fold: pf.fold };
-            self.wrap_turn(s, turn, more, text, user_bubble(s, p, &t.session, id, text, run, 0.0, false, None))
+            self.wrap_turn(s, turn, more, text, user_bubble(s, p, &t.session, id, text, run, 0.0, false, None, agent.as_deref()))
         }))
     }
 
@@ -149,6 +151,7 @@ impl RowSpec {
         if md_aux != 0 && rune_kit::math::may_have_math(&label) && let Some(m) = s.math_client() {
             m.hold();
         }
+        let agent = parts::prompt_agent(t, None);
         let ver = (
             cx.base,
             id,
@@ -157,10 +160,11 @@ impl RowSpec {
             pf.quotes_spring,
             [pf.fold.viewport.to_bits(), top.to_bits()],
             (s.user_status_version(id), md_aux),
+            agent.as_deref(),
         );
         Some(self.memo_row(p, shell, ver, || {
             let run = Place { above, below, top, fold: pf.fold };
-            self.wrap(s, user_bubble(s, p, &t.session, id, &label, run, 0.0, true, None))
+            self.wrap(s, user_bubble(s, p, &t.session, id, &label, run, 0.0, true, None, agent.as_deref()))
         }))
     }
 
@@ -200,6 +204,7 @@ impl RowSpec {
             glow,
             false,
             crate::user_parts::quotes_on_message(s, p, &t.session, id, text, false),
+            parts::prompt_agent(t, Some(message)).as_deref(),
         );
         if !s.assistive() {
             return self.wrap(s, bubble);
@@ -223,7 +228,7 @@ impl RowSpec {
                 let label = if cards.is_some() { item.text.clone() } else { s.pending_steer_label(item) };
                 let fold = unmemoized_prompt_fold(s, &t.session, id, &label);
                 let run = Place { above, below, top, fold };
-                user_bubble(s, p, &t.session, id, &label, run, 0.0, true, cards)
+                user_bubble(s, p, &t.session, id, &label, run, 0.0, true, cards, parts::prompt_agent(t, None).as_deref())
             }
             None => col(),
         };

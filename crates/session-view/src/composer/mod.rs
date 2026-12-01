@@ -353,6 +353,10 @@ pub trait ComposerHost: TimelineHost {
     fn composer_border_underlay(&self) -> bool {
         false
     }
+    /// The agent the next prompt runs with (`build`, `plan`), whose colour marks the composer.
+    fn composer_agent(&self) -> Option<String> {
+        None
+    }
     /// A queued prompt is open in the composer for an edit: Return confirms it, never stops.
     fn composer_editing(&self) -> bool {
         false
@@ -650,6 +654,7 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                 }
                 tx.focus("prompt", false);
             })
+            .children(s.composer_agent().and_then(|a| crate::user_parts::agent_accent(p, &a)).into_iter().flat_map(|c| crate::user_parts::accent_edge(c, composer_fill(p), [RADIUS; 4])))
             // Shell mode sends no attachments, so it shows none (`editor.tsx:272`).
             .children(if s.composer_shell_mode() { None } else { attachments::chips(s, p) })
             .child(
