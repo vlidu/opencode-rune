@@ -50,6 +50,24 @@ pub struct MentionInk {
     pub info: Color,
 }
 
+/// The colour a mode marks its composer and prompts with, as the terminal does: Plan yellow,
+/// Build violet. Any other agent keeps the neutral look.
+pub fn agent_accent(p: &Pal, agent: &str) -> Option<Color> {
+    let hex = |s: &str| rune::color::hex(s).unwrap_or(p.text);
+    match agent {
+        "plan" => Some(p.warning),
+        "build" => Some(if p.dark { hex("#c084fc") } else { hex("#8b5cf6") }),
+        _ => None,
+    }
+}
+
+/// A 3 pt edge down a surface's leading side that follows its rounded corners, like a CSS
+/// `border-left`: the surface's shape in `color`, then its own fill again 3 pt in.
+pub fn accent_edge(color: Color, under: Color, corners: [f32; 4]) -> [El; 2] {
+    let layer = |key: &str, left: f32, fill: Color| el().key(key.to_owned()).inert().pin(Some(left), Some(0.0), Some(0.0), Some(0.0)).corners(corners).fill(fill);
+    [layer("agent-accent", 0.0, color), layer("agent-accent-mask", 3.0, under)]
+}
+
 pub fn mention_ink(p: &Pal) -> MentionInk {
     if let Some(code) = p.code {
         return MentionInk { agent: code.ty, file: code.property, info: p.info };

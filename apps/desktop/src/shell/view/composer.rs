@@ -247,6 +247,9 @@ impl ComposerHost for App {
     fn composer_editing(&self) -> bool {
         self.queue_editing().is_some()
     }
+    fn composer_agent(&self) -> Option<String> {
+        Some(session_view::pickers::PickerHost::selection(self).agent)
+    }
     fn composer_face(&self, p: &Pal) -> Option<Vec<El>> {
         session_view::dock::face(self, p)
     }
