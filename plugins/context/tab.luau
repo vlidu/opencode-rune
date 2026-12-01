@@ -121,15 +121,16 @@ local RAW_ROW_NEXT = table.freeze({
     role = "button",
     w = "full",
     h = 31,
-    px = 13,
+    px = 12, -- ui.frame's border takes layout room: 1 pt border + 12 pt padding = 13 pt inset
     gap = 8,
     align = "center",
+    direction = "row",
     border = "border-base",
     borderSides = { 0, 1, 1, 1 },
     fill = "bg-base",
     hover = "surface-hover",
     hoverTransition = "instant",
-} :: UiBoxProps)
+} :: UiFrameProps)
 -- By whether the row starts the list, then whether it ends it shut: its corners.
 local RAW_CORNERS = table.freeze({
     [0] = table.freeze({ [0] = table.freeze({ 0, 0, 0, 0 }), [1] = table.freeze({ 0, 0, 8, 8 }) }),
@@ -395,7 +396,7 @@ local function rawMessages(
         local id, kind, isOpen = m.id, m.kind, opened[i]
         local last = i == #raws
         local created = m.created
-        local header = ui.row(if i == 1 then RAW_ROW else RAW_ROW_NEXT, {
+        local header = (if i == 1 then ui.row else ui.frame)(if i == 1 then RAW_ROW else RAW_ROW_NEXT :: any, {
             key = `raw-{id}`,
             label = `{kind} {id}`,
             corners = RAW_CORNERS[if i == 1 then 1 else 0][if last and not isOpen then 1 else 0],
