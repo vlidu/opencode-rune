@@ -94,6 +94,20 @@ pub fn prompt_meta<S: TimelineHost>(s: &S, t: &Transcript, message: Option<usize
     items
 }
 
+/// The agent a prompt ran with, found as `prompt_meta` finds its model: the last its turn's
+/// replies named, else the last named before it. `Message::User` carries none of its own.
+pub fn prompt_agent(t: &Transcript, message: Option<usize>) -> Option<String> {
+    let agent_of = |m: &Message| match m {
+        Message::Assistant(a) => a.agent.clone().filter(|a| !a.is_empty()),
+        _ => None,
+    };
+    let turn = message.and_then(|i| {
+        let end = t.messages[i + 1..].iter().position(|m| matches!(m, Message::User { .. } | Message::Note { .. })).map_or(t.messages.len(), |n| i + 1 + n);
+        t.messages[i + 1..end].iter().rev().find_map(agent_of)
+    });
+    turn.or_else(|| t.messages[..message.unwrap_or(t.messages.len())].iter().rev().find_map(agent_of))
+}
+
 /// A prompt's bubble, as Desktop's `user-message` (`message-part.css:10-567`): 14/21 text on
 /// `layer-02`, 8 by 12 inside, 10 pt corners, at most `min(82%, 64ch)` wide. A run of prompts
 /// sits 4 apart with the trailing corners tightened where they meet (`above`, `below`).
@@ -110,7 +124,7 @@ pub fn prompt_meta<S: TimelineHost>(s: &S, t: &Transcript, message: Option<usize
 /// `quotes` are the prompt's comment cards: inside the bubble under its words (`message-content.tsx:697-699`,
 /// `message-part.css:1931-1967`), or in its place when it has none.
 #[allow(clippy::too_many_arguments)]
-pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, body: &str, place: Place, glow: f32, steer: Option<&str>, quotes: Option<El>, meta: &[(String, bool)]) -> El {
+pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, body: &str, place: Place, glow: f32, steer: Option<&str>, quotes: Option<El>, meta: &[(String, bool)], agent: Option<&str>) -> El {
     let Place { above, below, top: over, fold } = place;
     let pending = steer.is_some();
     let menu = s.user_menu(p, session, id, body, pending);
@@ -138,6 +152,9 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
                 .opacity(glow)
                 .opacity_motion(INSTANT),
         );
+    }
+    if let Some(c) = agent.and_then(|a| crate::user_parts::agent_accent(p, a)) {
+        bubble = bubble.children(crate::user_parts::accent_edge(c, fill, [10.0, top, end, 10.0]));
     }
     let ink = if pending { p.muted } else { p.text };
     // Mentions read as badges (copying as their text); plain http(s) URLs become clickable links
