@@ -1,0 +1,114 @@
+//! Fork feature, not in the official app: a green or red dot on each model row of the model
+//! picker, saying whether its provider answers. A provider with a `baseURL` in the opencode
+//! config (a local engine: llama.cpp, Nib, hipfire) is up when `GET <baseURL>/models` answers;
+//! every other provider is up while the internet answers. Checked each time the picker opens.
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
+
+use opencode_kernel::Slot;
+
+use crate::App;
+
+/// Stands for every provider without a `baseURL`: they are up while the internet is.
+const CLOUD: &str = "";
+// ponytail: one host stands for every cloud provider; probe each provider's own API if that ever misleads.
+const CLOUD_URL: &str = "https://api.anthropic.com";
+const TIMEOUT: Duration = Duration::from_millis(1500);
+
+#[derive(Default)]
+pub(crate) struct Reach {
+    /// Providers with their own `baseURL`, as of the last opening.
+    local: HashSet<String>,
+    /// The last answer per provider (`CLOUD` for the rest); kept while a new round runs.
+    known: HashMap<String, bool>,
+    phase: Phase,
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Idle,
+    Probing { rx: Receiver<(String, bool)> },
+}
+
+pub(crate) static REACH: Slot<Reach> = Slot::new();
+
+enum Event {
+    Opened { local: HashSet<String>, rx: Receiver<(String, bool)> },
+    Answer(String, bool),
+    Done,
+}
+
+/// Opening while a round runs starts a new one; its old receiver is dropped with its answers.
+fn step(r: &mut Reach, event: Event) {
+    match event {
+        Event::Opened { local, rx } => {
+            r.local = local;
+            r.phase = Phase::Probing { rx };
+        }
+        Event::Answer(provider, up) => {
+            r.known.insert(provider, up);
+        }
+        Event::Done => r.phase = Phase::Idle,
+    }
+}
+
+/// Any HTTP answer, even an error status, means the server is there.
+fn answers(url: &str) -> bool {
+    let agent: ureq::Agent = net_trust::agent_config().timeout_global(Some(TIMEOUT)).http_status_as_error(false).build().into();
+    agent.get(url).call().is_ok()
+}
+
+/// Starts a round of checks; called when the model picker opens.
+pub(crate) fn open(s: &mut App) {
+    let local = crate::plugin_host::services::app_meta::provider_base_urls();
+    let names: HashSet<String> = local.keys().cloned().collect();
+    let (tx, rx) = mpsc::channel();
+    let waker = (*s.waker).clone();
+    let mut jobs: Vec<(String, String)> = local.into_iter().map(|(p, base)| (p, format!("{}/models", base.trim_end_matches('/')))).collect();
+    jobs.push((CLOUD.to_owned(), CLOUD_URL.to_owned()));
+    for (provider, url) in jobs {
+        let (tx, waker) = (tx.clone(), waker.clone());
+        std::thread::spawn(move || {
+            tx.send((provider, answers(&url))).ok();
+            if let Some(waker) = waker {
+                waker();
+            }
+        });
+    }
+    step(s.kernel.slots.get_mut(&REACH), Event::Opened { local: names, rx });
+}
+
+/// Takes the answers that have arrived; does nothing while idle.
+pub(crate) fn poll(s: &mut App) -> bool {
+    let mut events = Vec::new();
+    {
+        let Phase::Probing { rx } = &s.kernel.slots.untracked(&REACH).phase else { return false };
+        loop {
+            match rx.try_recv() {
+                Ok((p, up)) => events.push(Event::Answer(p, up)),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    events.push(Event::Done);
+                    break;
+                }
+            }
+        }
+    }
+    if events.is_empty() {
+        return false;
+    }
+    let r = s.kernel.slots.get_mut(&REACH);
+    for e in events {
+        step(r, e);
+    }
+    true
+}
+
+/// What the dot says for `provider`: nothing until its first answer.
+pub(crate) fn up(s: &App, provider: &str) -> Option<bool> {
+    let r = s.kernel.slots.untracked(&REACH);
+    let key = if r.local.contains(provider) { provider } else { CLOUD };
+    r.known.get(key).copied()
+}

@@ -261,6 +261,8 @@
   "rune.menu.file.closeAll": "Close All",
   "rune.message.quote": "Quote",
   "rune.model.favorited": "Favorited",
+  "rune.model.available": "Available",
+  "rune.model.unavailable": "Unavailable",
   "rune.notice.backgroundShell": "Background shell",
   "rune.openIn.failed": "Couldn't open",
   "rune.openIn.powershell7": "PowerShell 7",
