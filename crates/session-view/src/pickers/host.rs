@@ -372,7 +372,6 @@ pub trait PickerHost: ComposerHost {
         // chosen (`composer/selection.ts` `set`).
         if !draft { selected.effort = Effort::Chosen; }
         // What an agent that names no model runs with (`composer/selection.ts` `key`).
-        let fallback = (kind == Kind::Agent).then(|| self.picker_fallback_model()).flatten();
         let pk = self.pickers_mut();
         match kind {
             Kind::Model => {
@@ -409,24 +408,13 @@ pub trait PickerHost: ComposerHost {
                     let left = Choice { model: selected.model.clone(), effort: Effort::Chosen };
                     pk.choices.entry(session.clone()).or_default().insert(selected.agent.clone(), left);
                 }
-                match pk.choices.get(&session).and_then(|c| c.get(key)).cloned() {
-                    // The model the agent last had here comes back as it was. One a draft
-                    // remembered has no effort of its own, also in the session the draft
-                    // started (`composer/selection.ts` `remembered`).
-                    Some(c) => {
-                        selected.model = c.model;
-                        selected.effort = if draft { Effort::Inherited } else { c.effort };
-                    }
-                    // An agent new here runs with its own model, else with the one a session
-                    // nobody chose a model for starts with: the config's, a recent one or the
-                    // first (`composer/selection.ts` `key`, `selection.tsx` `key`). The model
-                    // on screen was the other agent's, so it does not stay. No effort is chosen.
-                    None => {
-                        if let Some(m) = pk.agent_models.get(key).cloned().or(fallback) {
-                            selected.model = m;
-                            selected.effort = Effort::Inherited;
-                        }
-                    }
+                // Fork: the model on screen stays when the agent changes, unless the new agent
+                // names its own model in its config (e.g. `reviewer` on Nib). Official brings back
+                // the model the agent last had here, else the config's default
+                // (`selection-machine.ts` `editSelection`, `composer/selection.ts` `key`).
+                if let Some(m) = pk.agent_models.get(key).cloned() {
+                    selected.model = m;
+                    selected.effort = Effort::Inherited;
                 }
                 selected.agent = key.into();
             }
