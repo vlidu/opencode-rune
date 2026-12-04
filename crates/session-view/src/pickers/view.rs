@@ -93,6 +93,10 @@ pub fn model_trigger<S: PickerHost>(s: &S, p: &Pal, provider: Option<&str>, mode
     }));
     let label = if provider.is_some() { label.child(crate::composer::slash(p, 6.0)) } else { label };
     let label = label.child(name);
+    let up = s.picker_provider_up(&s.selection().model.provider);
+    let label = row().shrink().min_w(0.0).gap(6.0).center_y()
+        .children(up.map(|up| el().key("model-up").size(7.0, 7.0).radius(3.5).fill(if up { p.success } else { p.v2.danger.fg })))
+        .child(label);
     let body = match badge {
         Some((words, danger)) => {
             let (fill, border, ink) = if danger { (p.danger_bg, p.danger_border, p.danger) } else { (p.layer2, p.border, p.muted) };

@@ -4,7 +4,7 @@
 //! every other provider is up while the internet answers. Checked each time the picker opens.
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use opencode_kernel::Slot;
 
@@ -15,6 +15,8 @@ const CLOUD: &str = "";
 // ponytail: one host stands for every cloud provider; probe each provider's own API if that ever misleads.
 const CLOUD_URL: &str = "https://api.anthropic.com";
 const TIMEOUT: Duration = Duration::from_millis(1500);
+/// Between rounds, so the composer's dot follows an engine started or stopped meanwhile.
+const EVERY: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 pub(crate) struct Reach {
@@ -27,8 +29,11 @@ pub(crate) struct Reach {
 
 #[derive(Default)]
 enum Phase {
+    /// Never checked yet.
     #[default]
-    Idle,
+    Fresh,
+    /// Waiting for the next round, due at `next`.
+    Idle { next: Instant },
     Probing { rx: Receiver<(String, bool)> },
 }
 
@@ -50,7 +55,7 @@ fn step(r: &mut Reach, event: Event) {
         Event::Answer(provider, up) => {
             r.known.insert(provider, up);
         }
-        Event::Done => r.phase = Phase::Idle,
+        Event::Done => r.phase = Phase::Idle { next: Instant::now() + EVERY },
     }
 }
 
@@ -80,11 +85,22 @@ pub(crate) fn open(s: &mut App) {
     step(s.kernel.slots.get_mut(&REACH), Event::Opened { local: names, rx });
 }
 
-/// Takes the answers that have arrived; does nothing while idle.
+/// Takes the answers that have arrived, and starts the next round when it is due.
 pub(crate) fn poll(s: &mut App) -> bool {
     let mut events = Vec::new();
     {
-        let Phase::Probing { rx } = &s.kernel.slots.untracked(&REACH).phase else { return false };
+        let rx = match &s.kernel.slots.untracked(&REACH).phase {
+            Phase::Probing { rx } => rx,
+            Phase::Idle { next } if Instant::now() >= *next && s.live() => {
+                open(s);
+                return false;
+            }
+            Phase::Fresh if s.live() => {
+                open(s);
+                return false;
+            }
+            _ => return false,
+        };
         loop {
             match rx.try_recv() {
                 Ok((p, up)) => events.push(Event::Answer(p, up)),
@@ -99,9 +115,17 @@ pub(crate) fn poll(s: &mut App) -> bool {
     if events.is_empty() {
         return false;
     }
+    let done = matches!(events.last(), Some(Event::Done));
     let r = s.kernel.slots.get_mut(&REACH);
     for e in events {
         step(r, e);
+    }
+    if done && let Some(waker) = (*s.waker).clone() {
+        // Frames stop while the app is idle: wake it when the next round is due.
+        std::thread::spawn(move || {
+            std::thread::sleep(EVERY);
+            waker();
+        });
     }
     true
 }
