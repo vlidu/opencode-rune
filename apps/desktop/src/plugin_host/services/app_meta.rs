@@ -455,7 +455,7 @@ fn load_all_local_options() -> BTreeMap<String, Value> {
     merged
 }
 
-/// Each configured provider's `options.baseURL` from the global opencode config (`providers`,
+/// Each configured provider's `settings.baseURL` (older configs: `options.baseURL`) from the global opencode config (`providers`,
 /// or the older `provider` key): the model picker's availability dot probes them.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn provider_base_urls() -> BTreeMap<String, String> {
@@ -474,7 +474,7 @@ pub(crate) fn provider_base_urls() -> BTreeMap<String, String> {
             let Ok(doc) = serde_json::from_str::<Value>(&strip_jsonc(&raw)) else { continue };
             for key in ["providers", "provider"] {
                 for (id, p) in doc[key].as_object().into_iter().flatten() {
-                    if let Some(url) = p["options"]["baseURL"].as_str() {
+                    if let Some(url) = p["settings"]["baseURL"].as_str().or_else(|| p["options"]["baseURL"].as_str()) {
                         urls.insert(id.clone(), url.to_owned());
                     }
                 }

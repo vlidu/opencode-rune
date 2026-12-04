@@ -211,8 +211,8 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bo
         .radius(LIST.row_radius)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.choose_picker_tx(&pick, tx))
         .child(row().key("check").size(pop::SLOT, pop::SLOT).center().children(selected.then(|| icon(&ic::CHECK, pop::SLOT).color(p.icon))))
-        .child(words)
         .children(up.map(|up| el().key("up").size(7.0, 7.0).radius(3.5).fill(if up { p.success } else { p.v2.danger.fg })))
+        .child(words)
         .children((!lit).then_some(budget.as_ref()).flatten().map(|(label, reached)|
             text(label.clone()).font(UI).color(if *reached { p.v2.danger.fg } else { p.faint })))
         .children(variant);
