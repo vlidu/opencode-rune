@@ -41,6 +41,7 @@ pub fn agent_accent(p: &Pal, agent: &str) -> Option<Color> {
     match agent {
         "plan" => Some(p.warning),
         "build" => Some(if p.dark { hex("#c084fc") } else { hex("#8b5cf6") }),
+        "reviewer" => Some(if p.dark { hex("#ff69b4") } else { hex("#db2777") }),
         _ => None,
     }
 }
