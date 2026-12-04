@@ -126,6 +126,11 @@ pub fn model_trigger<S: PickerHost>(s: &S, p: &Pal, m: &ModelRef, provider: Opti
         Some(mark) => row().key("model-mark").shrink().min_w(0.0).center_y().gap(if look.boxed() { 6.0 } else { 4.0 }).child(mark).child(label),
         None => label,
     };
+    // Fork feature: a green or red dot left of the name when the provider answers or not.
+    let up = s.picker_provider_up(&m.provider);
+    let label = row().shrink().min_w(0.0).gap(6.0).center_y()
+        .children(up.map(|up| el().key("model-up").size(7.0, 7.0).radius(3.5).fill(if up { p.success } else { p.v2.danger.fg })))
+        .child(label);
     let body = match badge {
         Some((words, danger)) => {
             let (fill, border, ink) = if danger { (p.danger_bg, p.danger_border, p.danger) } else { (p.layer2, p.border, p.muted) };
