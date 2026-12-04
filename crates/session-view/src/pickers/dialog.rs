@@ -162,6 +162,7 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bo
         .children(show_free_badge.then(|| pop::badge(p, opencode_i18n::t!("model.tag.free"))))
         .children(item.latest.then(|| pop::badge(p, opencode_i18n::t!("model.tag.latest"))));
     let budget = s.model_budget(&key);
+    let up = s.picker_provider_up(key.split_once(':').map_or("", |(provider, _)| provider));
     let effort_label = lit.then(|| {
         let effort = s.model_effort(&key).unwrap_or_default();
         if effort.is_empty() { opencode_i18n::t!("common.default").to_owned() } else { capitalize(&effort) }
@@ -186,6 +187,9 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bo
     if item.latest {
         desc_parts.push(opencode_i18n::t!("model.tag.latest"));
     }
+    if let Some(up) = up {
+        desc_parts.push(if up { opencode_i18n::t!("rune.model.available") } else { opencode_i18n::t!("rune.model.unavailable") });
+    }
     if let Some(label) = effort_label.as_deref() {
         desc_parts.push(label);
     }
@@ -208,6 +212,7 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bo
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.choose_picker_tx(&pick, tx))
         .child(row().key("check").size(pop::SLOT, pop::SLOT).center().children(selected.then(|| icon(&ic::CHECK, pop::SLOT).color(p.icon))))
         .child(words)
+        .children(up.map(|up| el().key("up").size(7.0, 7.0).radius(3.5).fill(if up { p.success } else { p.v2.danger.fg })))
         .children((!lit).then_some(budget.as_ref()).flatten().map(|(label, reached)|
             text(label.clone()).font(UI).color(if *reached { p.v2.danger.fg } else { p.faint })))
         .children(variant);

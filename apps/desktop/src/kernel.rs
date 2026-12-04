@@ -303,6 +303,8 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     b.register_slot(&crate::tabs::navigation_switch::NAV_SWITCH);
     b.register_slot(&crate::view::sidebar::recent_view::RECENT_VIEW);
     b.register_slot(&crate::view::home::tip::PROVIDER_TIP);
+    #[cfg(not(target_arch = "wasm32"))]
+    b.register_slot(&crate::session::composer::pickers::reachability::REACH);
     b.add_visibility("status_toast.visibility", |s, shown, tx| {
         crate::status_toast::visibility(s, shown, tx);
     });
@@ -384,6 +386,10 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         crate::export_logs::poll(s)
     })
     .after("language.poll");
+    #[cfg(not(target_arch = "wasm32"))]
+    b.schedule(stage::INGEST_LOCAL, "reachability.poll", |s, _, _| {
+        crate::session::composer::pickers::reachability::poll(s)
+    });
 
     // Precaution: `notifications.poll` can change `route` or answer `pending`/`requests` read by `speech.poll`.
     let speech_poll = b.schedule(stage::INGEST_DISPATCH, "speech.poll", |s, _, tx| {
