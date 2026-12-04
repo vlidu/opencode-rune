@@ -461,6 +461,35 @@ fn load_all_local_options() -> BTreeMap<String, Value> {
     merged
 }
 
+/// Each configured provider's `options.baseURL` from the global opencode config (`providers`,
+/// or the older `provider` key): the model picker's availability dot probes them.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn provider_base_urls() -> BTreeMap<String, String> {
+    let mut dirs = Vec::new();
+    if let Some(cfg_dir) = std::env::var_os("OPENCODE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(cfg_dir));
+    }
+    let home = crate::dirs::home();
+    if !home.is_empty() {
+        dirs.push(PathBuf::from(&home).join(".config").join("opencode"));
+    }
+    let mut urls = BTreeMap::new();
+    for dir in dirs {
+        for name in ["opencode.json", "opencode.jsonc"] {
+            let Ok(raw) = std::fs::read_to_string(dir.join(name)) else { continue };
+            let Ok(doc) = serde_json::from_str::<Value>(&strip_jsonc(&raw)) else { continue };
+            for key in ["providers", "provider"] {
+                for (id, p) in doc[key].as_object().into_iter().flatten() {
+                    if let Some(url) = p["options"]["baseURL"].as_str() {
+                        urls.insert(id.clone(), url.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    urls
+}
+
 /// Strips `//` & `/* ... */` comments and trailing commas before `}` or `]` outside string literals.
 #[cfg(not(target_arch = "wasm32"))]
 fn strip_jsonc(input: &str) -> String {

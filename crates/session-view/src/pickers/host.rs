@@ -94,6 +94,11 @@ pub trait PickerHost: ComposerHost {
         false
     }
 
+    /// Whether a provider answers right now (`Some(true)` green dot, `Some(false)` red), or
+    /// `None` to draw no dot. Fork feature: the official app has no such mark.
+    fn picker_provider_up(&self, _provider: &str) -> Option<bool> {
+        None
+    }
     /// A provider's mark beside its name in the narrow window's model drawer.
     fn picker_provider_mark(&self, _p: &Pal, _provider: &str) -> Option<El> {
         None

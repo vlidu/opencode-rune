@@ -272,6 +272,8 @@
   "rune.menu.file.closeAll": "Close All",
   "rune.message.quote": "Quote",
   "rune.model.favorited": "Favorited",
+  "rune.model.available": "Available",
+  "rune.model.unavailable": "Unavailable",
   "rune.notice.backgroundShell": "Background shell",
   "rune.notice.effortDefault": "Switched effort to Default",
   "rune.notice.effortSwitched": "Switched effort to {{effort}}",
