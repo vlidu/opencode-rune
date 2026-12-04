@@ -287,6 +287,11 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     fn close_side_tab(&mut self, tab_key: &str, tx: &mut Tx) {
         let _ = (tab_key, tx);
     }
+    /// Syncs the host's rendered file-picker filter editor (in the built-in `file` plugin) to
+    /// `query` and optionally focuses it (`open_file_picker`).
+    fn set_file_filter(&mut self, query: &str, focus: bool) {
+        let _ = (query, focus);
+    }
     /// Clears the side panel's quiet hover/focus state when the user interacts with the file filter.
     fn side_quiet_clear(&mut self) {}
     /// Forwards tab-switching key chords from the file filter field to the host's panels engine.
@@ -320,6 +325,12 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     /// Whether workspace-relative `path` should open as a live page in the embedded browser pane.
     fn opens_as_page(&self, path: &str) -> bool {
         let _ = path;
+        false
+    }
+    /// Whether session `sid` can open workspace files (such as open-codec WebM/Ogg videos) in an
+    /// isolated `oc-preview://` browser tab.
+    fn can_preview_in_browser(&self, sid: &str) -> bool {
+        let _ = sid;
         false
     }
     /// Opens workspace-relative `rel_path` as an isolated `oc-preview://` tab for session `sid`.

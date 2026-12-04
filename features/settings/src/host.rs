@@ -254,6 +254,11 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         self.settings_mut().pinch_zoom = on;
         crate::persist_settings_diff(self.persists(), &before, self.settings());
     }
+    fn set_keep_service_running(&mut self, enabled: bool) {
+        let before = self.settings().to_json();
+        self.settings_mut().keep_service_running = enabled;
+        crate::persist_settings_diff(self.persists(), &before, self.settings());
+    }
     fn set_scheme(&mut self, scheme: crate::types::Scheme, tx: &mut Tx) {
         tx.instant();
         let before = self.settings().to_json();
@@ -523,8 +528,8 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         let _ = key;
         false
     }
-    fn set_server_hidden(&mut self, key: &ServerKey, hidden: bool) {
-        let _ = (key, hidden);
+    fn set_server_hidden(&mut self, key: &ServerKey, hidden: bool, tx: &mut Tx) {
+        let _ = (key, hidden, tx);
     }
     fn server_add_menu_items(&self) -> Vec<(String, String)> {
         Vec::new()
@@ -544,6 +549,11 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         false
     }
     fn page_sign_out(&mut self) {}
+    /// Invoked after `SetServerShell` saves a server's terminal shell preference so cached shell
+    /// detection in other surfaces can invalidate.
+    fn on_server_shell_changed(&mut self, key: &ServerKey) {
+        let _ = key;
+    }
 
     // ── Shell navigation, focus, toasts, jobs & overlays ──────────────────────────────────────
 
@@ -561,6 +571,26 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     /// Invoked after `toggle_settings` opens Settings (e.g. focuses `"settings"` over a session).
     fn on_toggle_settings_opened(&mut self, tx: &mut Tx) {
         let _ = tx;
+    }
+    /// Invoked after persisted settings change so sibling windows can sync live (`opencode#67759`).
+    fn on_settings_changed(&mut self) {}
+    /// Opens the New navigation Row layout editor dialog (`settings-page.tsx:41-47`, `opencode#67795`).
+    fn open_navigation_layout_editor(&mut self, _tx: &mut Tx) {}
+    /// Migrates legacy tab groups, pin folders, and Recent pins into `navigation.groups` /
+    /// `navigation.pins` on New navigation's first enable (`experimental.tsx:29-65`, `opencode#67795`).
+    fn migrate_new_navigation(&mut self) {}
+    /// Whether this window is a dedicated popped-out Settings window (`platform.settingsWindow`).
+    fn is_settings_window(&self) -> bool {
+        false
+    }
+    /// Whether Settings can be popped out into a separate window (`surface.canPopOut()`).
+    fn can_pop_out_settings(&self) -> bool {
+        false
+    }
+    /// Moves (or opens) Settings in its own dedicated window (`surface.popOut()`).
+    fn pop_out_settings(&mut self, tx: &mut Tx) -> bool {
+        let _ = tx;
+        false
     }
     fn open_external(&mut self, url: &str, tx: &mut Tx) {
         harness_log::open_url(tx, url);

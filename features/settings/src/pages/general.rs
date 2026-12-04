@@ -89,7 +89,8 @@ fn toggle_spellcheck(s: &mut dyn SettingsHost) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn toggle_keep_service_running(s: &mut dyn SettingsHost) {
-    change_settings(s, |x| x.keep_service_running = !x.keep_service_running);
+    let next = !s.settings().keep_service_running;
+    s.set_keep_service_running(next);
 }
 
 fn toggle_mobile_diff_wrap(s: &mut dyn SettingsHost) {
@@ -118,6 +119,9 @@ fn toggle_terminal_mark(s: &mut dyn SettingsHost, id: &'static str) {
 
 fn interface_rows<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> Vec<(&'static str, El)> {
     let st = s.settings();
+    if st.new_navigation_enabled() {
+        return super::sidebar_nav::rows(s, p);
+    }
     if !st.navigation_prototype() {
         let control = crate::interface_mode::control(s, p);
         let row = setting_at(p, "settings-tab-layout", t!("settings.general.row.interfaceMode.title"), t!("settings.general.row.interfaceMode.description"), control, false);
@@ -144,36 +148,24 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     let alternate = Bind::SubmitAlternate.chord().map_or_else(String::new, opencode_ui::keymap::base::sentence);
     let other_enter = key_words(st.question_submit.other());
     let mut rows = interface_rows(s, p);
-    rows.extend([
-        (
-            "settings-shared-side-panel",
-            setting(
-                p,
-                "settings-shared-side-panel",
-                t!("settings.general.row.sharedSidePanel.title"),
-                t!("settings.general.row.sharedSidePanel.description"),
-                switch(p, "shared-side-panel-switch", st.shared_side_panel).on_press(|s: &mut H| toggle_shared_side_panel(s)),
-            ),
-        ),
-        (
+    rows.push((
+        "settings-language",
+        setting(
+            p,
             "settings-language",
-            setting(
+            t!("settings.general.row.language.title"),
+            t!("settings.general.row.language.description"),
+            select(
+                s,
                 p,
-                "settings-language",
+                "settings-language-select",
                 t!("settings.general.row.language.title"),
-                t!("settings.general.row.language.description"),
-                select(
-                    s,
-                    p,
-                    "settings-language-select",
-                    t!("settings.general.row.language.title"),
-                    opencode_i18n::locales().iter().map(|l| (l.id().to_owned(), l.label().to_owned())).collect(),
-                    opencode_i18n::locale().id(),
-                    pick_language,
-                ),
+                opencode_i18n::locales().iter().map(|l| (l.id().to_owned(), l.label().to_owned())).collect(),
+                opencode_i18n::locale().id(),
+                pick_language,
             ),
         ),
-    ]);
+    ));
     rows.extend(start_rows(s, p));
     rows.extend([
         (
@@ -204,6 +196,17 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
                 t!("settings.general.row.followUpBehavior.title"),
                 &t!("settings.general.row.followUpBehavior.description", keybind = alternate),
                 choice(s, p, "settings-follow-up-behavior-select", t!("settings.general.row.followUpBehavior.title"), st.follow_up, pick_follow_up),
+            ),
+        ),
+        // Moved below Follow-up behavior (`packages/app/src/settings/general/general.tsx:327-337`, `opencode#67951`).
+        (
+            "settings-shared-side-panel",
+            setting(
+                p,
+                "settings-shared-side-panel",
+                t!("settings.general.row.sharedSidePanel.title"),
+                t!("settings.general.row.sharedSidePanel.description"),
+                switch(p, "shared-side-panel-switch", st.shared_side_panel).on_press(|s: &mut H| toggle_shared_side_panel(s)),
             ),
         ),
         // `QuestionSubmitKeySetting` (`settings/general/general.tsx:140-168`): each choice is

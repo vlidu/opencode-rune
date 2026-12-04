@@ -1,8 +1,8 @@
 //! Desktop Studio console adapter over `opencode_plugin_runtime::console`.
 
-pub use opencode_plugin_runtime::console::{clear, eval_here, push, reloaded, version};
+pub use opencode_plugin_runtime::console::{Line, clear, clear_for, eval_here, lines_for, push, reloaded, version};
 
-use rune_luau::Data;
+use rune_psychoscript::Data;
 
 use crate::App;
 
@@ -14,7 +14,7 @@ pub fn lines(app: &App) -> Data {
 }
 
 /// Runs `source` in plugin `plugin`'s window VM, under its watchdog: as an expression first
-/// (`return <source>`), else as a chunk.
+/// (`return (<source>)`), else as a statement block.
 pub fn eval(app: &App, plugin: &str, source: &str) -> Result<String, String> {
     let script = app
         .plugins

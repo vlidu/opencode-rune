@@ -3,10 +3,9 @@
 //! `+` attach button, and instant Send / Stop button with `stop_glyph_swap()`.
 
 pub mod attachments;
+mod field_menu;
 pub use opencode_runtime::composer_mode as mode;
 pub use opencode_ui::prompt_history as history;
-
-use std::cell::Cell;
 
 use opencode_kit::client::PathAttachment;
 use opencode_kit::model::Attachment;
@@ -28,31 +27,25 @@ pub const PROMPT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
 /// Shell mode's editor (`editor.tsx:322`): the prompt's 13/20 at 440 in the mono face, -0.04 tracking.
 pub const SHELL_PROMPT: TextStyle = TextStyle::new(13.0, 440.0).mono().lh(20.0).tracking(-0.04);
 
-thread_local! {
-    static WHOLE: Cell<bool> = const { Cell::new(true) };
-}
-
-/// Whether the composer showed its whole prompt when last laid out: a longer one scrolls inside
-/// the editor, its words starting out of sight.
-pub fn shows_whole_prompt() -> bool {
-    WHOLE.get()
-}
-
-/// Where sent prompt `local` shows up. When the timeline shows its end, it rises out of the
-/// composer, its words where they were typed. Read further up, nothing flies: the timeline cuts
-/// to its end, where the message already stands. A prompt longer than the composer, whose words
-/// start out of sight in it, arrives where it lands instead of flying.
+/// Where sent prompt `local` shows up. When the timeline shows its end, every prompt — short,
+/// wrapped, or scrolled past `COMPOSER_MAX_H` — rises cleanly out of the editor slot on one
+/// unified `SLIDE` spring (Rune's slot-clipped `Tx::launch_gated` masks the bottom edge at the
+/// composer toolbar and holds `Pending` invisible until landing). Read further up, nothing flies:
+/// the timeline cuts to its end, where the message already stands.
 pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, tx: &mut Tx) {
     if s.ends().at_end(session) {
+        tx.motion(opencode_ui::roll::SLIDE);
+        tx.follow_edge();
         if s.smooth_timeline() {
             tx.unclipped_flights();
         }
-        if shows_whole_prompt() {
-            tx.launch(from, format!("u-{local}/bubble"));
-        }
+        let gate = s.working_state().fades.launch(local);
+        tx.launch_gated(from, format!("u-{local}/bubble"), gate);
     } else {
         // Re-attach follow immediately alongside the instant jump so a same-tick settle cannot
-        // snap back to the old scrolled-up anchor (`interaction.ts:183-199`).
+        // snap back to the old scrolled-up anchor (`interaction.ts:183-199`). The cut is one
+        // instant change, so nothing (the status line's match) flies across it.
+        tx.instant();
         s.ends_mut().set_at_end(session, true);
         tx.scroll_to_bottom_instant(format!("scroll-{session}"));
     }
@@ -61,12 +54,13 @@ pub fn land<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, 
 /// Like [`land`], but keeps a scrolled-up timeline where it is instead of jumping to the end.
 pub fn land_in_place<S: TimelineHost>(s: &mut S, session: &str, local: &str, from: &str, tx: &mut Tx) {
     if s.ends().at_end(session) {
+        tx.motion(opencode_ui::roll::SLIDE);
+        tx.follow_edge();
         if s.smooth_timeline() {
             tx.unclipped_flights();
         }
-        if shows_whole_prompt() {
-            tx.launch(from, format!("u-{local}/bubble"));
-        }
+        let gate = s.working_state().fades.launch(local);
+        tx.launch_gated(from, format!("u-{local}/bubble"), gate);
     }
 }
 
@@ -100,6 +94,12 @@ pub fn stop_glyph_swap() -> Transition {
 /// which stop a running session in the composer.
 pub fn is_stop_shortcut(ev: &KeyEvent) -> bool {
     crate::keymap::Bind::Stop.matches(ev)
+}
+
+/// `is_stop_shortcut`, following keyboard layout and physical-key fallback on non-Latin layouts
+/// (`packages/app/src/shell/commands/keymap.ts`, `opencode#66179`).
+pub fn is_stop_shortcut_tx(ev: &KeyEvent, tx: &Tx) -> bool {
+    crate::keymap::Bind::Stop.matches_tx(ev, tx)
 }
 
 /// Ghost toolbar button shared by Desktop's agent/model/effort pickers.
@@ -368,14 +368,73 @@ pub fn stopping<S: ComposerHost>(s: &S) -> bool {
     s.composer_busy() && !ready(s) && !s.composer_dictating()
 }
 
-/// ↵ (⌘↵ too): sends, or stops the run when Send shows as Stop, as Desktop does. A held ↵'s
-/// repeats never stop it.
-pub fn submit_or_stop<S: ComposerHost>(s: &mut S, tx: &mut Tx) {
-    // A queued prompt open for an edit goes back to the queue, even blank (`model.ts:550-556`).
-    if !stopping(s) || s.composer_editing() {
-        return s.composer_send(tx);
+/// Stop takes Send's place as soon as a send leaves the composer blank, so the second click of a
+/// double click on Send would stop the session it just prompted. A Stop click within 400 ms of a
+/// Send click is ignored; keyboard Stop is not delayed
+/// (`packages/app/src/composer/editor/editor.tsx:1603`, `opencode#67542`).
+pub const STOP_AFTER_SEND_SECS: f64 = 0.4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum StopGuardState {
+    #[default]
+    Ready,
+    Cooldown { until: f64 },
+}
+
+enum StopGuardEvent {
+    SendClicked { now: f64 },
+    StopClicked { now: f64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopGuardEffect {
+    None,
+    AllowStop,
+}
+
+impl StopGuardState {
+    fn step(&mut self, event: StopGuardEvent) -> StopGuardEffect {
+        match event {
+            StopGuardEvent::SendClicked { now } => {
+                *self = StopGuardState::Cooldown { until: now + STOP_AFTER_SEND_SECS };
+                StopGuardEffect::None
+            }
+            StopGuardEvent::StopClicked { now } => match *self {
+                StopGuardState::Cooldown { until } if now < until => StopGuardEffect::None,
+                _ => {
+                    *self = StopGuardState::Ready;
+                    StopGuardEffect::AllowStop
+                }
+            },
+        }
     }
-    if !tx.key_repeat() {
+}
+
+thread_local! {
+    static SUBMIT_STOP_GUARD: std::cell::Cell<StopGuardState> = const { std::cell::Cell::new(StopGuardState::Ready) };
+}
+
+/// Records a pointer click on Send/Steer/Queue (`editor.tsx:1592,1736,1752`, `opencode#67542`).
+pub fn record_send_click<S: ComposerHost>(s: &S) {
+    let now = s.clock();
+    SUBMIT_STOP_GUARD.with(|cell| {
+        let mut st = cell.get();
+        let _ = st.step(StopGuardEvent::SendClicked { now });
+        cell.set(st);
+    });
+}
+
+/// Stops the run on a pointer Stop click unless it arrived within [`STOP_AFTER_SEND_SECS`] of a
+/// Send click (`editor.tsx:1587,1720`, `opencode#67542`).
+pub fn stop_from_click<S: ComposerHost>(s: &mut S, tx: &mut Tx) {
+    let now = s.clock();
+    let allow = SUBMIT_STOP_GUARD.with(|cell| {
+        let mut st = cell.get();
+        let eff = st.step(StopGuardEvent::StopClicked { now });
+        cell.set(st);
+        eff == StopGuardEffect::AllowStop
+    });
+    if allow {
         s.composer_stop(tx);
     }
 }
@@ -460,11 +519,7 @@ pub fn composer<S: ComposerHost>(s: &S, p: &Pal) -> El {
 /// Renders the shared composer, keyed `{scope}-composer` when `scope` isn't empty.
 pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
     let docked = s.composer_docked_actions() && scope.is_empty();
-    let (pad, shown) = (
-        rune::memo::layout_with("editor-pad", |r| r[3]),
-        rune::memo::layout_with("editor-scroll", |r| r[3]),
-    );
-    WHOLE.set(!matches!((pad, shown), (Some(pad), Some(shown)) if pad > shown + 0.5));
+
     let ready = ready(s);
     let busy = s.composer_busy();
     let stop = stopping(s);
@@ -484,11 +539,14 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
             let b = if s.composer_shell_mode() { b.tab_index(-1) } else { b };
             b.help(label).help_above().on_press_tx(move |s: &mut S, tx: &mut Tx| {
                 if stop {
-                    s.composer_stop(tx);
-                } else if s.composer_shift_held() {
-                    s.composer_send_in_place(tx);
+                    stop_from_click(s, tx);
                 } else {
-                    s.composer_send(tx);
+                    record_send_click(s);
+                    if s.composer_shift_held() {
+                        s.composer_send_in_place(tx);
+                    } else {
+                        s.composer_send(tx);
+                    }
                 }
             })
         } else {
@@ -596,7 +654,14 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                             .fill(composer_fill(p).alpha(0.92))
                                             .child(text(gt.to_owned()).font(TextStyle::new(12.0, 440.0).lh(18.0)).color(ghost_color(kind)).truncate())
                                     });
-                                    col().key("editor-pad").w_full().pr(SCROLLBAR).child(
+                                    // While the field springs open to new lines its layout already
+                                    // holds them, so the scroll fade sees nothing hidden and the
+                                    // moving bottom edge would slice them: `prompt-clip` feathers
+                                    // that edge over the field's own 8 pt bottom padding, empty at
+                                    // rest. A node fades only its descendants (Rune's
+                                    // `paint/build/finish.rs`), so the fade sits on a wrapper; the
+                                    // ghost text beside it and the scroll bar stay whole.
+                                    col().key("editor-pad").w_full().pr(SCROLLBAR).child(col().key("prompt-clip").w_full().clip_fade_linear(0.0, 0.0, 0.0, 8.0).child(
                                         named_prompt(s, prompt_dir(
                                             crate::style::field(
                                                 s.composer_edit(),
@@ -622,11 +687,20 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
                                         .on_edit(S::composer_edit_mut)
                                         .pill_style(mention_pill_style(p))
                                         .on_pill_secondary(S::composer_on_pill_secondary)
+                                        .field_menu(field_menu::build::<S>, field_menu::pick::<S>)
                                         .on_input_change(S::composer_on_change)
                                         .on_input_key(S::composer_on_key)
                                         .on_input_paste(attachments::paste::<S>)
-                                        .on_submit(submit_or_stop::<S>),
-                                    )
+                                        // Like the TUI and Desktop, blank Enter never interrupts
+                                        // (`packages/app/src/composer/machine.ts:405`, `opencode#60977`);
+                                        // only Stop, Escape and Ctrl+G do. Held Enter repeats are ignored
+                                        // (`editor.tsx:390`).
+                                        .on_submit(|s: &mut S, tx: &mut Tx| {
+                                            if !tx.key_repeat() {
+                                                s.composer_send(tx);
+                                            }
+                                        }),
+                                    ))
                                     .children(ghost_overlay)
                                 },
                     )),

@@ -58,15 +58,25 @@ pub fn torn_out(s: &App) -> bool {
     s.kernel.slots.untracked(&LAYOUT).tearing.get()
 }
 
+/// Clears any stale horizontal tear-out flag (and restores a torn-out preview window) when a
+/// fresh press begins or the window loses focus.
+pub fn cancel_tab_tear(s: &mut App) {
+    if torn_out(s) {
+        s.kernel.slots.untracked(&LAYOUT).tearing.set(false);
+        s.tear_back();
+    }
+}
+
 /// Whether grouped side tabs are active (`isGroupedSidebarList`, `titlebar.tsx:638`).
 pub fn on(s: &App) -> bool {
-    s.settings.tab_groups()
+    !s.narrow()
+        && s.settings.tab_groups()
         && s.tab_layout() == crate::layout_state::TabLayout::Vertical
         && s.settings.sidebar_organize.effective() == crate::settings::Organize::List
 }
 
 pub fn servers(s: &App) -> usize {
-    crate::servers::registry::list(s).len()
+    crate::servers::registry::visible(s).len()
 }
 
 pub fn effective_mode(s: &App) -> Mode {
@@ -132,9 +142,28 @@ fn folder_name(dir: &str) -> String {
 }
 
 pub fn groups(s: &App, items: &[Meta]) -> Option<Vec<Group>> {
-    let known: Vec<String> = crate::servers::registry::list(s).iter().map(|e| e.key().as_str().to_owned()).collect();
+    let known: Vec<String> = crate::servers::registry::visible(s).iter().map(|e| e.key().as_str().to_owned()).collect();
     let st = state(s);
-    model::build(items, &st.doc, known.len(), &known, &st.filter.text, opencode_i18n::t!("sidebar.view.other"))
+    let mut built = model::build(items, &st.doc, known.len(), &known, &st.filter.text, opencode_i18n::t!("sidebar.view.other"))?;
+    for g in &mut built {
+        g.all.retain(|&i| s.tabs.get(i).is_some_and(|t| s.tab_in_strip(t)));
+        g.visible.retain(|&i| s.tabs.get(i).is_some_and(|t| s.tab_in_strip(t)));
+    }
+    built.retain(|g| !g.all.is_empty());
+    Some(built)
+}
+
+/// Visible tab UIDs from already-computed `list` in exact visual grouped order.
+pub fn visible_uids_from(s: &App, list: &[Group]) -> Vec<String> {
+    let mut out = Vec::new();
+    for g in list {
+        for &idx in &g.visible {
+            if let Some(t) = s.tabs.get(idx) {
+                out.push(t.uid());
+            }
+        }
+    }
+    out
 }
 
 /// Visible tab UIDs in exact visual grouped order (for `nav_order()`, ⌘1–9, and `#63089` hints).
@@ -144,22 +173,15 @@ pub fn visible_uids(s: &App) -> Option<Vec<String>> {
     }
     let items = metas(s);
     let list = groups(s, &items)?;
-    let mut out = Vec::new();
-    for g in list {
-        for &idx in &g.visible {
-            if let Some(t) = s.tabs.get(idx) {
-                out.push(t.uid());
-            }
-        }
-    }
-    Some(out)
+    Some(visible_uids_from(s, &list))
 }
 
 /// Next visible tab UID when closing `uid` while grouped side tabs are active (`closeTab`,
 /// `tab-groups-ui.tsx:396-415`, #65165). Keeps collapsed groups closed instead of stepping into a
 /// hidden tab-order neighbour and auto-expanding its group.
 pub fn next_visible_after_closing(s: &App, uid: &str) -> Option<String> {
-    let visible = visible_uids(s)?;
+    let mut visible = visible_uids(s)?;
+    visible.retain(|u| u == uid || !crate::tabs::strip_motion::closing_uid(s, u));
     let at = visible.iter().position(|u| u == uid)?;
     visible.get(at + 1).or_else(|| at.checked_sub(1).and_then(|p| visible.get(p))).cloned()
 }
@@ -190,8 +212,8 @@ fn has_unremembered_auto_group(s: &App) -> bool {
     };
     match mode {
         Mode::None => false,
-        Mode::Server => s.tabs.iter().any(|t| !known("server:", t.server.as_str())),
-        Mode::Project => s.tabs.iter().any(|t| !known("project:", project_seed(s, t))),
+        Mode::Server => s.tabs.iter().any(|t| s.tab_visible(t) && !known("server:", t.server.as_str())),
+        Mode::Project => s.tabs.iter().any(|t| s.tab_visible(t) && !known("project:", project_seed(s, t))),
     }
 }
 
@@ -331,7 +353,7 @@ fn unnamed(n: usize) -> String {
 }
 
 pub fn create(s: &mut App, seed: Option<&str>) {
-    let uid = seed.map(str::to_owned).or_else(|| s.current_tab()).or_else(|| s.tabs.first().map(Tab::uid));
+    let uid = seed.map(str::to_owned).or_else(|| s.current_tab()).or_else(|| s.tabs.iter().find(|t| s.tab_visible(t)).map(Tab::uid));
     let Some(key) = uid.and_then(|uid| s.tab(&uid).map(tab_key)) else { return };
     let id = crate::windows::store::new_id();
     update(s, |d| {
@@ -422,6 +444,10 @@ pub fn handle_tab_tear(s: &mut App, uid: &str, tab_index: usize, d: &rune::Drag,
     let was_tearing = torn_out(s);
     let now_tearing = d.dx.abs() >= TEAR_DX;
     match d.phase {
+        rune::Phase::Down if was_tearing => {
+            cancel_tab_tear(s);
+            false
+        }
         rune::Phase::Move if now_tearing || was_tearing => {
             if now_tearing && !was_tearing {
                 state_mut(s).drag = drag::State::Idle;

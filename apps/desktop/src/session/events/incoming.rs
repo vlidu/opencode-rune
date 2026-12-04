@@ -61,6 +61,8 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
                     crate::session_menu::unread::set(s, &server, id, false);
                     crate::session_menu::preferences::forget(s, &server, id);
                     crate::pickers::saved::forget(s, id);
+                    let ids: Vec<String> = std::iter::once(id.to_owned()).chain(e.done.deleted.iter().cloned()).collect();
+                    crate::tabs::snooze::forget(s, &server, &ids);
                     moved = s.on_server_inbox_removed(&server, id, &e.done.deleted, false, tx);
                 } else if e.ty == "session.archived" && let Some(id) = e.data["sessionID"].as_str() {
                     let server = crate::servers::runtime::active(s).clone();
@@ -68,6 +70,12 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
                 }
                 if let Some(open_id) = open_deleted && !moved && s.route == Route::here(open_id.clone()) {
                     crate::session_state::missing(s, &open_id, tx);
+                }
+                // A session deleted or archived elsewhere leaves the sidebar on its springs, as an
+                // archive here does (`tabs::strip_motion`), unless its page was showing: that
+                // page changes, and lands at once.
+                if matches!(e.ty.as_str(), "session.deleted" | "session.archived") && !gone && !moved {
+                    tx.animated();
                 }
                 reacted | gone | moved
             }
@@ -83,13 +91,16 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
 fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
     match m {
         Incoming::Reconnected => {
-            tx.instant();
+            tx.animated();
             crate::connect::picker_reads::refresh(s);
             s.windows_forgotten();
             crate::session_state::reconnected(s, tx);
             crate::location_missing::reconnected(s, tx);
             let active_server = crate::servers::runtime::active(s).clone();
             s.sidebar_inbox.branches.reconnected(&active_server);
+            // Re-fetch slash commands and mention catalogs after reconnect (`packages/client/src/solid/data.ts:2541-2544`).
+            s.kernel.slots.get_mut(&crate::add_menu::ADD_MENU).slash.invalidate(&active_server, None);
+            s.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_catalog(&active_server, None);
             reconnect::back(s);
             crate::plugin_host::bridge::servers::on_stream_up(s, &active_server);
             // Terminals that failed under the old connection attach again (`server.connected`).
@@ -112,6 +123,7 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         // The first open: the link was never down, but the health poll can stand down now.
         Incoming::Opened => {
             reconnect::back(s);
+            crate::inbox_model::retry_failed_archived(s);
             let active_server = crate::servers::runtime::active(s).clone();
             crate::plugin_host::bridge::servers::on_stream_up(s, &active_server);
             crate::start_location::ask(s);
@@ -276,7 +288,19 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 session_view::jump::settle(s, tx);
             }
         }
-        Incoming::LookupMissing(id) => return s.start_lookup_missing(&id, tx),
+        Incoming::LookupMissing(id) => {
+            if s.start_lookup_missing(&id, tx) {
+                return true;
+            }
+            // A restored or `--session` route verified via `Request::Lookup` returned 404: fall back to Home.
+            let here = crate::servers::runtime::active(s);
+            if s.route == Route::here(id.clone()) && !s.tabs.iter().any(|t| !t.is_draft() && t.server == *here && t.id == id) {
+                s.launch.cold_transcript = None;
+                *s.route = Route::Home;
+                return true;
+            }
+            return false;
+        }
         Incoming::Inbox { session, items } => {
             if s.queue.starts.has(&session) {
                 s.promote_start(&session, None, tx);
@@ -319,14 +343,14 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 if s.queue.starts.has(&session) && s.unsent.state(&id) == Some(crate::send_failed::State::Failed) {
                     s.start_failed(&session, &id, &error, tx);
                 }
-            } else if s.queue.starts.is_cancelled(&session) {
+            } else if s.handle_cancelled_failed(&session) {
                 return false;
             } else if !s.start_failed(&session, &id, &error, tx) && !s.send_failed(&id, &error) {
                 status_toast::from_wire(s, error);
             }
         }
-        Incoming::Pending { session, epoch, permissions, forms } => {
-            if s.request_reads.is_stale(&session, epoch) {
+        Incoming::Pending { session, directory, epoch, permissions, forms } => {
+            if s.request_reads.is_stale(&session, directory.as_deref(), epoch) {
                 return false;
             }
             let is_not_found = |e: &opencode_kit::wire_error::WireError| {
@@ -335,17 +359,17 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             let perm_failed = matches!(&permissions, Err(e) if !is_not_found(e));
             let form_failed = matches!(&forms, Err(e) if !is_not_found(e));
             let any_failed = perm_failed || form_failed;
-            s.settle_pending(&session, epoch, any_failed, tx);
+            s.settle_pending(&session, directory.as_deref(), epoch, any_failed, tx);
             let inbox = !any_failed && !s.sidebar_inbox.settled() && s.sidebar_inbox.heard_pending(&session);
             let mut changed = inbox;
             // Sync permissions and forms independently: a transient HTTP error on either endpoint
             // never prunes cached items, and a delayed GET never deletes a request that arrived
             // over SSE after `epoch` was stamped (`data.ts:2132,2182`).
             if let Ok(items) = permissions {
-                changed |= apply_pending_kind(s, &session, epoch, false, items);
+                changed |= apply_pending_kind(s, &session, directory.as_deref(), epoch, false, items);
             }
             if let Ok(items) = forms {
-                changed |= apply_pending_kind(s, &session, epoch, true, items);
+                changed |= apply_pending_kind(s, &session, directory.as_deref(), epoch, true, items);
             }
             return changed;
         }
@@ -360,7 +384,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             return message(s, Incoming::Opened, tx);
         }
         Incoming::Active(ids) => {
-            tx.instant();
+            tx.animated();
             // Overlay execution SSE events received while `Request::Active` was in flight so live
             // transitions supersede the snapshot (`packages/client/src/solid/data.ts:783-807`).
             let deltas = s.stops.active_sync.landed();
@@ -387,7 +411,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         }
         Incoming::Projects(projects) => {
             s.session_search.invalidate();
-            tx.instant();
+            tx.animated();
             *s.projects = projects;
             s.sort_projects();
             s.list_unlisted_worktrees();
@@ -396,6 +420,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         Incoming::Flags { directory, req, outcome } => crate::session::meta::flags::answered(s, req, directory, outcome, tx),
         Incoming::ProjectOpened { location, projects, session } => {
             s.apply_project_opened(location, projects, session, tx);
+            s.list_unlisted_worktrees();
         }
         Incoming::Settled { ticket, result } => settled(s, ticket, result, tx),
         #[cfg(not(target_arch = "wasm32"))]
@@ -451,10 +476,19 @@ impl App {
 }
 
 /// Applies one successful `/permission` (`is_form = false`) or `/form` (`is_form = true`) snapshot
-/// for `session` at `epoch`: prunes only entries of that kind absent from `items` and NOT received
-/// over SSE after `epoch` was stamped, then merges `items`.
-fn apply_pending_kind(s: &mut App, session: &str, epoch: u64, is_form: bool, items: Vec<Pending>) -> bool {
+/// for `session` at `epoch`: prunes only entries of that kind (and matching `directory` for
+/// `session == "global"`) absent from `items` and NOT received over SSE after `epoch` was stamped,
+/// then merges `items`.
+fn apply_pending_kind(s: &mut App, session: &str, directory: Option<&str>, epoch: u64, is_form: bool, items: Vec<Pending>) -> bool {
     let matches_kind = |p: &Pending| matches!(p, Pending::Form { .. }) == is_form;
+    let matches_dir = |p: &Pending| {
+        session != "global"
+            || match (p.directory(), directory.filter(|d| !d.is_empty())) {
+                (Some(a), Some(b)) => opencode_kit::path::same(opencode_kit::path::trim(a), opencode_kit::path::trim(b)),
+                (None, None) => true,
+                _ => false,
+            }
+    };
     let to_drop: Vec<String> = s
         .requests
         .iter()
@@ -463,8 +497,8 @@ fn apply_pending_kind(s: &mut App, session: &str, epoch: u64, is_form: bool, ite
                 && !items.iter().any(|i| i.id() == id)
                 && !s.request_reads.arrived_after(id, epoch)
                 && match s.pending.iter().find(|p| p.id() == id) {
-                    Some(p) => matches_kind(p),
-                    None => (!id.starts_with("per")) == is_form,
+                    Some(p) => matches_kind(p) && matches_dir(p),
+                    None => session != "global" && (!id.starts_with("per")) == is_form,
                 }
         })
         .map(|(_, id)| id.clone())
@@ -476,6 +510,7 @@ fn apply_pending_kind(s: &mut App, session: &str, epoch: u64, is_form: bool, ite
         .filter(|p| {
             p.session() == session
                 && matches_kind(p)
+                && matches_dir(p)
                 && !items.iter().any(|i| i.id() == p.id())
                 && !s.request_reads.arrived_after(p.id(), epoch)
         })
@@ -486,6 +521,7 @@ fn apply_pending_kind(s: &mut App, session: &str, epoch: u64, is_form: bool, ite
         s.pending.retain(|p| {
             p.session() != session
                 || !matches_kind(p)
+                || !matches_dir(p)
                 || items.iter().any(|i| i.id() == p.id())
                 || reads.arrived_after(p.id(), epoch)
         });

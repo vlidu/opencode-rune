@@ -324,7 +324,11 @@ fn probe_http(server: &opencode_kit::client::Server, conn: &ServerConn) -> Probe
     let deadline = rune::time::Instant::now() + opencode_kit::servers::probe::PROBE_TIMEOUT;
     let mut count = 0u32;
     loop {
-        match server.get("/api/info") {
+        let remaining = deadline.saturating_duration_since(rune::time::Instant::now());
+        if remaining.is_zero() {
+            return ProbeResult::Unreachable;
+        }
+        match server.get_within("/api/info", remaining) {
             Ok(v) => match opencode_kit::servers::probe::ServerInfo::from_json(&v) {
                 Some(info) => return ProbeResult::Healthy {
                     version: Some(info.version),
@@ -366,7 +370,10 @@ fn probe(s: &App, key: &ServerKey, attempt: Attempt) -> Option<ProbeResult> {
         };
         let (server, result) = (current.clone(), probe_http(&current, &conn));
         #[cfg(not(target_arch = "wasm32"))]
-        let (server, result) = if result == ProbeResult::Unreachable && discover_sidecar && super::sidecar::managed() {
+        let (server, result) = if matches!(result, ProbeResult::Unreachable | ProbeResult::Unauthorized)
+            && discover_sidecar
+            && super::sidecar::managed()
+        {
             match super::sidecar::reconnect() {
                 Ok(restarted) => {
                     let res = probe_http(&restarted, &conn);

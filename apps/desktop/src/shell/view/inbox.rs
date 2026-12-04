@@ -240,7 +240,14 @@ pub(crate) fn reveal(s: &App, key: &str, tx: &mut Tx) {
     let items = items(&order, ui, drafts.len());
     let epoch = epoch(&items, &order);
     let card = format!("ib-{key}");
-    let row = items.iter().find(|l| matches!(l, Line::Card { at, .. } if order.rows[*at].key == card)).map(|l| l.key(&order, &drafts, &epoch));
+    let row = items
+        .iter()
+        .find(|l| match l {
+            Line::Card { at, .. } => order.rows[*at].key == card,
+            Line::Draft { at, .. } => drafts[*at] == key,
+            _ => false,
+        })
+        .map(|l| l.key(&order, &drafts, &epoch));
     tx.scroll_into_view(row.unwrap_or(card));
 }
 
@@ -405,7 +412,7 @@ fn working_header(s: &App, p: &Pal, open: bool) -> El {
 /// turns shut, and whose label shimmers when `shimmer`.
 fn toggle_header(s: &App, p: &Pal, g: Group, open: bool, shimmer: bool) -> El {
     let label = if shimmer {
-        session_view::working::shimmer(s, p, group_label(g), HEADER, 0.0)
+        session_view::working::shimmer(s, p, group_label(g), HEADER)
     } else {
         text(group_label(g)).key("label").font(HEADER).color(p.muted).group_color(p.text)
     };
@@ -629,10 +636,13 @@ fn open_menu(s: &mut App, key: &str, archived: bool, at: rune::PointerPress, tx:
         crate::session_menu::Line::Item(i) if matches!(i.id, "read" | "unread") => Some(Item::new(i.id, i.title)),
         _ => None,
     })).flatten();
-    // `inbox.tsx:830-845,989-998` (opencode#66576): Rename, Pin/Unpin, Mark read/unread, ---, Copy >, Export…, ---, Archive/Unarchive, Delete….
+    // `inbox.tsx:930-945` (opencode#66576, opencode#67748): Rename, Regenerate title, Pin/Unpin, Mark read/unread, ---, Copy >, Export..., ---, Archive/Unarchive, Delete...
+    let regenerating = s.kernel.slots.get(&crate::session_menu::MENUS).generating(&server, &id);
+    let subagent = crate::servers::runtime::with_server(s, &server, |s| s.session(&id).is_some_and(|i| i.parent.is_some())).unwrap_or(false);
     let copy_sub = crate::servers::runtime::with_server(s, &server, |s| crate::session_menu::copy::submenu(s, &server, &id)).flatten();
     let mut menu = Menu::new(t!("command.category.session"))
-        .item(Item::new("rename", t!("common.rename")))
+        .item(Item::new("rename", t!("common.rename")).enabled(!regenerating))
+        .item(Item::new("regenerate-title", t!("common.regenerateTitle")).enabled(!subagent && !regenerating))
         .item(Item::new("pin", if pinned { t!("sidebar.recent.unpin") } else { t!("sidebar.recent.pin") }))
         .items(read)
         .separator();
@@ -652,7 +662,7 @@ fn open_menu(s: &mut App, key: &str, archived: bool, at: rune::PointerPress, tx:
             // Pins are shared with the other sidebar layouts (`usePins`).
             Some("pin") => pins::update(s, |doc| if pinned { doc.unpin(&pin) } else { doc.pin(pin) }),
             Some("rename") => s.open_rename_dialog(&target),
-            Some(action @ ("export" | "read" | "unread")) => crate::session_menu::run(s, &target, action, tx),
+            Some(action @ ("regenerate-title" | "export" | "read" | "unread")) => crate::session_menu::run(s, &target, action, tx),
             Some(action) if action.starts_with("copy:") => crate::session_menu::run(s, &target, action, tx),
             Some("archive") => s.on_inbox_row(&key, |s, id| s.archive_session(id, tx)),
             Some("unarchive") => s.on_inbox_row(&key, |s, id| s.unarchive_session(id)),
@@ -672,7 +682,7 @@ pub(crate) fn draft_ids(s: &App) -> Vec<String> {
     s.tabs
         .iter()
         .rev()
-        .filter(|t| t.is_draft() && (matches!(&*s.route, Route::Draft(id) if *id == t.id) || s.draft_has_content(&t.id)))
+        .filter(|t| t.is_draft() && s.tab_visible(t) && (matches!(&*s.route, Route::Draft(id) if *id == t.id) || s.draft_has_content(&t.id)))
         .map(|t| t.id.clone())
         .collect()
 }
@@ -683,8 +693,7 @@ fn draft_card(s: &App, p: &Pal, tab: &crate::tabs::Tab) -> El {
     let selected = matches!(&*s.route, Route::Draft(id) if *id == tab.id);
     let project = (tab.server == crate::servers::runtime::current()).then(|| s.project_at(&tab.directory)).flatten();
     let name = project_or_dir(project, &tab.directory);
-    let words = s.draft_text(&tab.id).unwrap_or_default();
-    let title = words.trim().lines().next().filter(|l| !l.trim().is_empty()).map_or_else(|| t!("command.session.new").to_owned(), |l| l.trim().to_owned());
+    let title = crate::tabs::draft_title(s.draft_text(&tab.id).as_deref());
     let (open, menu) = (tab.uid(), tab.uid());
     let card = col()
         .key(format!("ib-{}", tab.id))

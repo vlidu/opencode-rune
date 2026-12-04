@@ -1,7 +1,7 @@
 //! Pure-Rust desktop driver for the OpenCode server's `experimental.browser` v4 RPC protocol
 //! (`packages/gui-plugins/src/browser/{pane,pane-machine,machine,model}.ts`, `PRE-08` `#63500`).
 //!
-//! Lives in `StateSlots` (`BROWSER_RPC`, zero fields on `struct App`), wakes zero Luau VMs, and
+//! Lives in `StateSlots` (`BROWSER_RPC`, zero fields on `struct App`), wakes zero plugin VMs, and
 //! keeps every session's tab namespace (`tab_<uuid>`) isolated by construction.
 
 mod comes_back;
@@ -13,6 +13,7 @@ mod pending_previews;
 mod session;
 mod start_gate;
 mod suppression;
+pub(crate) mod diag_log;
 mod tunnel;
 mod workers;
 
@@ -29,7 +30,7 @@ use opencode_kit::servers::ServerKey;
 use rune::{Tx, Waker, time::Instant};
 use serde_json::Value;
 
-pub use self::comes_back::person_came;
+pub use self::comes_back::{on_location_shutdown, person_came};
 pub use self::exec::wake::{is_tab_or_session_busy, on_tab_hibernated};
 use self::session::SessionAttachment;
 pub use self::tunnel::grant_remote_navigation;

@@ -30,7 +30,6 @@ use std::time::Duration;
 
 pub use opencode_plugin_runtime::dormant::{Asleep, Record, Wait, Why};
 use opencode_plugin_runtime::dormant::{Records, RecordsEffect, RecordsEvent, contribs_of, parse_records, record_kinds};
-use opencode_plugin_spec as spec;
 use rune::Tx;
 
 use super::plugin::Contribs;
@@ -124,7 +123,7 @@ pub fn note_started(app: &mut App, i: usize) {
     let Some(hash) = super::sources::files_hash(&p.manifest.id, &p.origin, p.tier) else { return };
     let id = p.manifest.id.clone();
     let app_half = super::app_half::each(|a| (*a.half.id == *id).then(|| record_kinds(&a.half.contribs.borrow(), &["menubar_items", "mcp_tools"]))).into_iter().next().unwrap_or_default();
-    let vm = p.script().and_then(rune_luau::Script::vm_id);
+    let vm = p.script().and_then(rune_psychoscript::Script::vm_id);
     let mut signals: Vec<String> = p
         .half
         .signals
@@ -166,7 +165,7 @@ pub fn save(app: &mut App) {
 pub fn doze(app: &mut App, i: usize, record: Record, background: bool) {
     let p = &app.plugins.list[i];
     let id = p.manifest.id.clone();
-    super::sources::intern_icons(&id, &p.origin.files());
+    super::sources::intern_origin_icons(&id, &p.origin);
     *p.half.contribs.borrow_mut() = contribs_of(&record.window);
     p.half.epoch.set(p.half.epoch.get() + 1);
     let wait = if background { Wait::Idle } else { Wait::FirstUse };
@@ -302,12 +301,13 @@ pub fn wake(app: &mut App, id: &str, why: Why) -> bool {
     running
 }
 
-/// Plugin `id` was turned off while dormant: its recorded contributions go with it.
+/// Plugin `id` was turned off or replaced while dormant: its recorded contributions go with it.
 pub fn forget(app: &mut App, id: &str) {
-    if app.plugins.dormant.asleep.remove(id).is_some()
-        && let Some(half) = app.plugins.half(id)
-    {
-        *half.contribs.borrow_mut() = Contribs::default();
+    app.plugins.dormant.catch_up.remove(id);
+    if app.plugins.dormant.asleep.remove(id).is_some() {
+        if let Some(half) = app.plugins.half(id) {
+            *half.contribs.borrow_mut() = Contribs::default();
+        }
         release_app_half(id);
     }
 }

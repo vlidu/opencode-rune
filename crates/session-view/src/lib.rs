@@ -9,7 +9,7 @@
 
 pub use opencode_runtime::detail;
 pub use opencode_ui::keymap::base as keymap;
-pub use opencode_ui::{dialog, focus, odometer, palette, scroller, sheet, themes};
+pub use opencode_ui::{dialog, focus, inline, odometer, palette, roll, scroller, sheet, themes};
 
 pub mod activity;
 pub mod agent_start;
@@ -19,6 +19,7 @@ pub mod composer;
 pub mod copied;
 pub mod diagram;
 pub mod disclosure;
+pub mod experiments;
 pub mod dock;
 pub mod fixture;
 pub mod fold;
@@ -500,6 +501,11 @@ pub trait TimelineHost: Sized + 'static {
     /// The server's `full_codemode` flag (`GET /api/experimental/flag`, `opencode#66509`):
     /// gates script file diffs/counts and enables the flat execute layout.
     fn full_codemode(&self, _session: &str) -> bool {
+        false
+    }
+    /// Settings › Experimental › New Code Mode timeline (`opencode#67515`): flatten Code Mode
+    /// `execute` scripts into native timeline rows even when `full_codemode` is enabled.
+    fn flatten_code_mode(&self) -> bool {
         false
     }
     /// Settings › Preferences › Wrap code blocks (`general.wrapCodeBlocks`, anomalyco/opencode#64545).

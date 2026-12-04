@@ -1,7 +1,7 @@
 //! System notifications, as OpenCode Desktop posts them (`shell/notifications/notification.tsx` and
 //! the desktop platform's `notify`): when an agent finishes (off by default), when a permission is
 //! asked (on), when the agent asks a question or an MCP server asks for input (on) and when a run
-//! fails (off), for a session with an open tab, and only while the window isn't focused. A click
+//! fails (off), for a session with an open tab (or an Inbox session in Inbox layout), and only while the window isn't focused. A click
 //! brings the app forward and opens that session. At most 40 stay in the system's list; posting
 //! another takes the oldest out.
 //!
@@ -401,7 +401,9 @@ fn decide(host: &dyn NotificationsHost, ty: &str, data: &Value, sid: &str, runni
         }
         "permission.asked" | "form.created" => {
             let (kind, title, asker) = request(ty, data, sid)?;
-            if host.is_session_silenced(&asker) || !prefs.get(kind) || (ty == "permission.asked" && host.auto_accepts_permission(&asker)) {
+            // `notification.tsx:430-433` (`opencode#67687`): `metadata.required === true` notifies even under auto-approve.
+            let required = data["metadata"]["required"].as_bool() == Some(true);
+            if host.is_session_silenced(&asker) || !prefs.get(kind) || (ty == "permission.asked" && !required && host.auto_accepts_permission(&asker)) {
                 return None;
             }
             // The asking session's own tab, else its root's: a subagent's request waits there.

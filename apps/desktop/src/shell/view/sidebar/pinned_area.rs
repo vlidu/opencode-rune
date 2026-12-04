@@ -80,7 +80,7 @@ pub(crate) fn side_tabs(s: &App, p: &Pal) -> El {
     }
     let rest: Vec<usize> = match groups {
         Some(_) => vec![],
-        None => s.tabs.iter().enumerate().filter(|(_, t)| !pins::holds(s, t)).map(|(i, _)| i).collect(),
+        None => s.tabs.iter().enumerate().filter(|(_, t)| s.tab_in_strip(t) && !pins::holds(s, t)).map(|(i, _)| i).collect(),
     };
     let mut content = col().key("consolidated-content").w_full().children(area);
     if let Some(groups) = groups {
@@ -105,11 +105,16 @@ pub(crate) fn side_tabs(s: &App, p: &Pal) -> El {
 
 /// Vertical `PinnedArea` for side tabs (`divider = true`) and Consolidated List (`divider = false`).
 pub(crate) fn vertical(s: &App, p: &Pal, divider: bool) -> Option<El> {
-    let doc = &pins::state(s).doc;
-    if doc.items.is_empty() {
+    let nav_order = s.nav_order();
+    vertical_with_nav(s, p, divider, &nav_order)
+}
+
+/// Vertical `PinnedArea` using a caller-supplied `nav_order` (shared with `recent_consolidated`).
+pub(crate) fn vertical_with_nav(s: &App, p: &Pal, divider: bool, nav_order: &[String]) -> Option<El> {
+    let items = pins::visible_items(s);
+    if items.is_empty() {
         return None;
     }
-    let nav_order = s.nav_order();
     let show_hints = crate::tab_hints::shown(s);
     let mut area = col()
         .key("pinned-area")
@@ -121,13 +126,13 @@ pub(crate) fn vertical(s: &App, p: &Pal, divider: bool) -> Option<El> {
     if !divider {
         area = area.pb(16.0);
     }
-    for item in &doc.items {
+    for item in &items {
         area = match item {
-            PinItem::Session(r) => area.child(vertical_session(s, p, r, &nav_order, show_hints)),
-            PinItem::Group(g) => area.child(vertical_group(s, p, g, &nav_order, show_hints)),
+            PinItem::Session(r) => area.child(vertical_session(s, p, r, nav_order, show_hints)),
+            PinItem::Group(g) => area.child(vertical_group(s, p, g, nav_order, show_hints)),
         };
     }
-    let has_unpinned = s.tabs.iter().any(|t| !pins::holds(s, t));
+    let has_unpinned = s.tabs.iter().any(|t| s.tab_in_strip(t) && !pins::holds(s, t));
     if divider && has_unpinned {
         area = area.child(el().key("pinned-divider").mx(8.0).my(12.0).h(1.0).fill(p.border_muted).a11y_hidden());
     }
@@ -137,11 +142,11 @@ pub(crate) fn vertical(s: &App, p: &Pal, divider: bool) -> Option<El> {
 /// Horizontal `PinnedArea` for top tabs (`pinned-area.tsx`, `orientation="horizontal"`):
 /// leading divider, icon-only pinned sessions and outlined groups, trailing divider.
 pub(crate) fn horizontal(s: &App, p: &Pal) -> Option<El> {
-    if !s.settings.navigation_prototype() {
+    if !(s.settings.navigation_prototype() || s.settings.new_navigation_enabled()) {
         return None;
     }
-    let doc = &pins::state(s).doc;
-    if doc.items.is_empty() {
+    let items = pins::visible_items(s);
+    if items.is_empty() {
         return None;
     }
     let nav_order = s.nav_order();
@@ -154,7 +159,7 @@ pub(crate) fn horizontal(s: &App, p: &Pal) -> Option<El> {
         .gap(4.0)
         .center_y()
         .child(sep("pinned-sep-start"));
-    for item in &doc.items {
+    for item in &items {
         bar = match item {
             PinItem::Session(r) => bar.child(horizontal_session(s, p, r, &nav_order, show_hints)),
             PinItem::Group(g) => bar.child(horizontal_group(s, p, g, &nav_order, show_hints)),
@@ -442,10 +447,11 @@ fn horizontal_group(s: &App, p: &Pal, g: &PinGroup, nav_order: &[String], show_h
 }
 
 fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx) {
-    // `pinned-area.tsx:546-559` (opencode#66576): Rename, PinMenuItems, Mark read/unread, ---, Copy >, Export….
+    // `pinned-area.tsx:546-562` (opencode#66576, opencode#67499): Rename, PinMenuItems, Mark read/unread, ---, Copy >, Export…, ---, Close tab.
     crate::session_menu::hydrate(s);
     let target = Target::on(&r.server, &r.session_id, Spot::Row);
     let (server, id) = (r.server.clone(), r.session_id.clone());
+    let pin = r.clone();
     let read = crate::servers::runtime::with_server(s, &server, |s| {
         crate::session_menu::lines(s, &target).into_iter().find(|line| {
             matches!(line, crate::session_menu::Line::Item(i) if matches!(i.id, "read" | "unread"))
@@ -457,7 +463,12 @@ fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx
     })
     .flatten();
     let known = copy_sub.is_some();
-    let mut lines = vec![crate::session_menu::Line::Extra(Item::new("rename", t!("common.rename")))];
+    let regenerating = s.kernel.slots.get(&crate::session_menu::MENUS).generating(&server, &id);
+    let subagent = crate::servers::runtime::with_server(s, &server, |s| s.session(&id).is_some_and(|i| i.parent.is_some())).unwrap_or(false);
+    let mut lines = vec![
+        crate::session_menu::Line::Extra(Item::new("rename", t!("common.rename")).enabled(!regenerating)),
+        crate::session_menu::Line::Extra(Item::new("regenerate-title", t!("common.regenerateTitle")).enabled(known && !subagent && !regenerating)),
+    ];
     lines.extend(pins::menu_lines(s, &server, &id));
     if let Some(read_line) = read {
         lines.push(read_line);
@@ -469,6 +480,8 @@ fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx
     lines.push(crate::session_menu::Line::Extra(
         Item::new("export", format!("{}\u{2026}", t!("common.export"))).enabled(known && !s.exporting(&server, &id)),
     ));
+    lines.push(crate::session_menu::Line::Sep);
+    lines.push(crate::session_menu::Line::Extra(Item::new("close", t!("common.closeTab"))));
     let menu = crate::session_menu::menu(&lines);
     s.kernel.slots.get_mut(&crate::session_menu::MENUS).on = Some(target.clone());
     tx.instant();
@@ -477,7 +490,8 @@ fn open_pin_menu(s: &mut App, r: &PinRef, press: rune::PointerPress, tx: &mut Tx
         tx.instant();
         match picked {
             Some("rename") => crate::session_menu::rename_dialog::open(s, &target),
-            Some(action @ ("export" | "read" | "unread")) => crate::session_menu::run(s, &target, action, tx),
+            Some("close") => pins::close(s, &pin, tx),
+            Some(action @ ("regenerate-title" | "export" | "read" | "unread")) => crate::session_menu::run(s, &target, action, tx),
             Some(action) if action.starts_with("copy:") => crate::session_menu::run(s, &target, action, tx),
             Some(menu_id) => {
                 pins::run_menu(s, &server, &id, menu_id);

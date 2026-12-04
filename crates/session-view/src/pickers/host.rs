@@ -8,7 +8,7 @@ use super::{ADD_PROJECT_KEY, Choice, Effort, FAVORITES, FREE, Item, Kind, Model,
 use super::hover::ModelHover;
 use crate::composer::ComposerHost;
 use crate::palette::Pal;
-use crate::popover::{self as pop, Nav, cycle, nav};
+use crate::popover::{self as pop, Nav, cycle, nav_tx};
 
 /// Host hooks for the agent, model and effort pickers. The provided methods are the pickers'
 /// behaviour; a host overrides only the hooks above them.
@@ -40,6 +40,11 @@ pub trait PickerHost: ComposerHost {
     }
     /// What the server last said the open session runs with (either part may be empty).
     fn picker_running(&self) -> Option<Selection>;
+    /// Whether the open session has a staged revert (`packages/app/src/composer/submit.ts`
+    /// `applySelection`: committing a revert can move the session's model, so it must be re-applied).
+    fn picker_reverted(&self) -> bool {
+        false
+    }
     /// The model when neither the session nor its agent names one.
     fn picker_fallback_model(&self) -> Option<ModelRef> {
         None
@@ -102,7 +107,7 @@ pub trait PickerHost: ComposerHost {
     fn durable(&self) -> Selection {
         let pk = self.pickers();
         let info = self.picker_running();
-        let agent = pk.effective_agent(info.as_ref().map_or("", |i| i.agent.as_str())).to_owned();
+        let agent = pk.effective_agent(info.as_ref().map_or("", |i| i.agent.as_str()), self.picker_show_agent()).to_owned();
         if let Some(model) = info.map(|i| i.model).filter(|m| !m.id.is_empty()) {
             return Selection { model, agent, effort: Effort::Chosen };
         }
@@ -120,16 +125,16 @@ pub trait PickerHost: ComposerHost {
     /// `pick` with the effort its model inherits now, when it chose none: the saved effort
     /// and the configured one may have changed since it was kept (`composer/selection.ts`
     /// `variant.current`).
-    fn with_inherited(&self, mut pick: Selection) -> Selection {
-        if pick.effort == Effort::Inherited {
-            pick.model.variant = self.pickers().inherited_effort(&pick.agent, &pick.model.key(), self.picker_draft());
-        }
-        pick
+    fn with_inherited(&self, pick: Selection) -> Selection {
+        self.pickers().resolve_selection(pick, self.picker_draft())
     }
 
-    /// What the next prompt switches the session to: a pick that differs from what it runs
-    /// with. An agent switch can move the model, so the model goes with it, as Desktop sends it.
-    /// A new session takes what the toolbar shows, so it starts as it says.
+    /// What the next prompt switches the session to (`packages/app/src/composer/submit.ts`
+    /// `applySelection`): compares the composer's displayed selection against what the server
+    /// actually stores on the session (`picker_running`), never against client-side fallback
+    /// defaults (`durable`). When the server session has no model pinned (`session.model = null`),
+    /// differs from the composer, has a staged revert, or lags a recent switch from this client,
+    /// the composer's selection goes out so the server pins and runs the exact model shown.
     fn picked_choice(&self) -> (Option<String>, Option<ModelRef>) {
         if let Some((id, info)) = self.picker_subagent() {
             let picked = self.pickers().selections.get(&id);
@@ -137,15 +142,31 @@ pub trait PickerHost: ComposerHost {
             let model = picked.map(|p| p.model.clone()).unwrap_or(info.model);
             return (Some(agent).filter(|a| !a.is_empty()), Some(model).filter(|m| !m.id.is_empty()));
         }
+        let scope = self.picker_scope();
         let draft = self.picker_draft();
-        let picked = match self.pickers().selections.get(&self.picker_scope()) {
-            Some(p) => self.with_inherited(p.clone()),
-            None if draft => self.durable(),
-            None => return (None, None),
+        let pk = self.pickers();
+        let has_override = pk.selections.get(&scope).is_some();
+        let picked = self.selection();
+        if draft {
+            // Omit the client fallback before `/api/agent` lands so the server applies its
+            // configured `default_agent` instead of pinning `build`
+            // (`packages/app/src/providers/models/agent.ts:5-7`).
+            let agent = (!picked.agent.is_empty() && (has_override || !pk.agents.is_empty())).then(|| picked.agent.clone());
+            let model = (!picked.model.id.is_empty()).then(|| picked.model.clone());
+            return (agent, model);
+        }
+        let running = self.picker_running();
+        let running_agent = running.as_ref().map(|i| i.agent.as_str()).filter(|a| !a.is_empty());
+        let running_model = running.as_ref().map(|i| &i.model).filter(|m| !m.id.is_empty());
+        let agent = match running_agent {
+            Some(cur) => (picked.agent != cur && !picked.agent.is_empty()).then(|| picked.agent.clone()),
+            None => (!picked.agent.is_empty() && (has_override || !pk.agents.is_empty())).then(|| picked.agent.clone()),
         };
-        let now = self.durable();
-        let agent = (draft || picked.agent != now.agent).then(|| picked.agent.clone());
-        let model = (agent.is_some() || picked.model != now.model).then(|| picked.model.clone()).filter(|m| !m.id.is_empty());
+        let model_matches = running_model.is_some_and(|cur| super::same_model(cur, &picked.model));
+        let lag = pk.last_switched.get(&scope).is_some_and(|last| !super::same_model(last, &picked.model));
+        let model = (agent.is_some() || self.picker_reverted() || !model_matches || lag)
+            .then(|| picked.model.clone())
+            .filter(|m| !m.id.is_empty());
         (agent, model)
     }
 
@@ -430,9 +451,17 @@ pub trait PickerHost: ComposerHost {
         }
         if draft && kind != Kind::Agent { pk.remember_draft_pick(&session, &selected); }
         let live = !self.picker_draft();
-        let durable = self.durable();
+        let running = self.picker_running();
         let pk = self.pickers_mut();
-        if live && selected == durable { pk.selections.remove(&session); } else { pk.selections.insert(session.clone(), selected); }
+        let matches_server = live
+            && running.as_ref().is_some_and(|cur| {
+                !cur.agent.is_empty()
+                    && cur.agent == selected.agent
+                    && !cur.model.id.is_empty()
+                    && super::same_model(&cur.model, &selected.model)
+            })
+            && !pk.last_switched.get(&session).is_some_and(|last| !super::same_model(last, &selected.model));
+        if matches_server { pk.selections.remove(&session); } else { pk.selections.insert(session.clone(), selected); }
         self.picker_changed(&session);
         true
     }
@@ -511,18 +540,11 @@ fn group_by_provider<'a>(models: Vec<&'a Model>) -> Vec<(String, Vec<&'a Model>)
 /// With no search, each provider's shown models go by name and the providers in Desktop's
 /// order (`select-dialog.tsx:85-98`, `:496`): its popular ones first, then the rest by name.
 fn model_items(pk: &Pickers) -> Vec<Item> {
-    // Rows are grouped by the provider's id; the header says its name.
-    let console = super::workspace::console_provider_group(pk);
-    let note_name = |m: &Model| -> String {
-        match &console {
-            Some(g) if g.provider_ids.contains(&m.provider) => g.short_name(&m.group).to_owned(),
-            _ => m.group.clone(),
-        }
-    };
+    // Rows are grouped by the provider's id; the header says its name as sent.
     let item = |m: &Model, group: &str, heading: &str, note: bool| Item {
         key: m.key.clone(), label: m.name.clone(), group: group.to_owned(), heading: heading.to_owned(),
-        note: if note { note_name(m) } else { String::new() }, free: m.free, latest: m.latest,
-        workspace: None, workspace_badge: None,
+        note: if note { m.group.clone() } else { String::new() }, free: m.free, latest: m.latest,
+        workspace: None,
     };
     let searching = !pk.search.text.trim().is_empty();
     let (favorites, recent, raw_groups) = if searching {
@@ -534,11 +556,12 @@ fn model_items(pk: &Pickers) -> Vec<Item> {
                 search::score(&pk.search.text, &fields).map(|score| (score, m))
             })
             .collect();
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| rune::text::compare_names(&a.1.name, &b.1.name)));
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| newest_first(&a.1.name, &b.1.name)));
         (Vec::new(), Vec::new(), group_by_provider(hits.into_iter().map(|(_, m)| m).collect()))
     } else {
         let prefs = &pk.prefs;
-        let find = |k: &String| pk.models.iter().find(|m| &m.key == k);
+        // Hidden models stay out of Favorites and Recent (`picker-sections.ts`, `select-dialog.tsx`, `opencode#67756`).
+        let find = |k: &String| pk.models.iter().find(|m| &m.key == k && m.speed.is_none() && pk.visible(m));
         // Saved entries may name a model at any of its speeds; the lists show each model once
         // (`models.tsx` `recent`, `favorite`).
         let once = |keys: &[String]| keys.iter().map(|k| pk.standard_key(k)).fold(Vec::new(), |mut out: Vec<String>, k| { if !out.contains(&k) { out.push(k); } out });
@@ -546,8 +569,14 @@ fn model_items(pk: &Pickers) -> Vec<Item> {
         let recent: Vec<&Model> = recent.iter().filter(|k| !favorites.contains(k)).filter_map(find).collect();
         let favorites: Vec<&Model> = favorites.iter().filter_map(find).collect();
         let lead = |m: &Model| favorites.iter().chain(&recent).any(|x| x.key == m.key);
-        let mut rest: Vec<&Model> = pk.models.iter().filter(|m| m.speed.is_none() && pk.visible(m) && !lead(m)).collect();
-        rest.sort_by(|a, b| provider_rank(a).cmp(&provider_rank(b)).then_with(|| rune::text::compare_names(&a.name, &b.name)));
+        // A provider may list one model under two ids (an alias and its version, as Claude's
+        // `opus` and `claude-opus-5-5`): the first listed stands for both, and none repeats a lead row.
+        let named = |m: &Model, other: &Model| m.provider == other.provider && m.name == other.name;
+        let mut rest: Vec<&Model> = Vec::new();
+        for m in pk.models.iter().filter(|m| m.speed.is_none() && pk.visible(m) && !lead(m)) {
+            if !rest.iter().chain(&favorites).chain(&recent).any(|x| named(m, x)) { rest.push(m); }
+        }
+        rest.sort_by(|a, b| provider_rank(a).cmp(&provider_rank(b)).then_with(|| newest_first(&a.name, &b.name)));
         (favorites, recent, group_by_provider(rest))
     };
 
@@ -587,6 +616,49 @@ fn model_items(pk: &Pickers) -> Vec<Item> {
     super::workspace::apply_workspace_grouping(pk, out)
 }
 
+/// Model names in order: families by name, each family's newest version first, so
+/// "Opus 5.5" leads "Opus 5" and "Opus 4.8". Versions are runs of digits and dots.
+pub(super) fn newest_first(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    #[derive(PartialEq)]
+    enum Tok { Text(String), Num(Vec<u64>) }
+    fn toks(s: &str) -> Vec<Tok> {
+        let mut out = Vec::new();
+        let mut chars = s.chars().peekable();
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_digit() {
+                let mut run = String::new();
+                while let Some(&d) = chars.peek() {
+                    if !(d.is_ascii_digit() || d == '.') { break; }
+                    run.push(d);
+                    chars.next();
+                }
+                out.push(Tok::Num(run.split('.').filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect()));
+            } else {
+                let mut run = String::new();
+                while let Some(&d) = chars.peek() {
+                    if d.is_ascii_digit() { break; }
+                    run.extend(d.to_lowercase());
+                    chars.next();
+                }
+                out.push(Tok::Text(run));
+            }
+        }
+        out
+    }
+    let (ta, tb) = (toks(a), toks(b));
+    for (x, y) in ta.iter().zip(&tb) {
+        let o = match (x, y) {
+            (Tok::Text(x), Tok::Text(y)) => x.cmp(y),
+            (Tok::Num(x), Tok::Num(y)) => y.cmp(x),
+            (Tok::Num(_), Tok::Text(_)) => Ordering::Less,
+            (Tok::Text(_), Tok::Num(_)) => Ordering::Greater,
+        };
+        if o != Ordering::Equal { return o; }
+    }
+    ta.len().cmp(&tb.len()).then_with(|| rune::text::compare_names(a, b))
+}
+
 /// Desktop's `popularProviders` (`providers/catalog/order.ts`), which lead the list in this order.
 // `packages/app/src/providers/catalog/order.ts` (`opencode#66736`).
 const POPULAR: [&str; 10] = ["opencode-go", "opencode", "google-ai-plan", "openai", "anthropic", "claude-agent", "github-copilot", "google", "openrouter", "vercel"];
@@ -604,7 +676,7 @@ fn picker_keys<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if open == Kind::Model && super::workspace::header_menu_key(s, ev, tx) { return true; }
         if open == Kind::Model && flyout_key(s, ev, tx) { return true; }
         let is_space = matches!(&ev.key, Key::Text(t) if t == " ") && ev.mods == Default::default();
-        match nav(ev) {
+        match nav_tx(ev, tx) {
             Some(Nav::Close) => s.close_picker_with(menu::CloseReason::Escape, tx),
             // In the model dialog Tab moves on to Connect and Manage, as Desktop's does.
             Some(Nav::Leave) if open == Kind::Model => return false,
@@ -639,7 +711,7 @@ fn picker_keys<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 let eff = menu::step(&mut s.pickers_mut().menu, menu::Event::Jump { last: ev.key == Key::End, items: &keys });
                 s.apply_menu_effect(eff, tx);
             }
-            None if crate::keymap::Bind::Favorite.matches(ev) && open == Kind::Model => {
+            None if crate::keymap::Bind::Favorite.matches_tx(ev, tx) && open == Kind::Model => {
                 if let Some(key) = s.picker_active() { s.toggle_favorite(&key, false); }
                 s.model_list_keyed();
             }
@@ -716,3 +788,4 @@ fn flyout_key<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.flyout_event(hover::machine::Event::Highlight { id: &id, option }, tx);
     true
 }
+

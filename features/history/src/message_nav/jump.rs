@@ -348,7 +348,11 @@ pub fn history(server: &Server, sid: &str, attachment: &str) -> Result<Vec<Promp
     let mut cursor: Option<String> = None;
     loop {
         let after = cursor.as_deref().map(|c| format!("&cursor={}", percent_encode(c))).unwrap_or_default();
-        let page = server.read(&format!("/api/session/{sid}/message?type=user&limit=200{after}")).map_err(|e| e.to_string())?;
+        // Matches `packages/app/src/session/dialog-jump-to-message.tsx:121` (30 s per page,
+        // with `experimental-media-uri` so large attachments stay refs).
+        let page = server
+            .read_media_refs_within(&format!("/api/session/{sid}/message?type=user&limit=200{after}"), Duration::from_secs(30))
+            .map_err(|e| e.to_string())?;
         for m in page["data"].as_array().into_iter().flatten().filter(|m| m["type"] == "user") {
             out.push(Prompt {
                 id: m["id"].as_str().unwrap_or_default().to_owned(),
@@ -364,7 +368,8 @@ pub fn history(server: &Server, sid: &str, attachment: &str) -> Result<Vec<Promp
 }
 
 fn words(m: &Value, attachment: &str) -> String {
-    let list = |k: &str| m[k].as_array().into_iter().flatten().filter(|x| !x["mention"].as_bool().unwrap_or(false));
+    // `mention` is an object `{ start, end, text }` when present (`packages/app/src/session/commands/dialog-jump-to-message.tsx:31-33`).
+    let list = |k: &str| m[k].as_array().into_iter().flatten().filter(|x| x["mention"].is_null());
     let mut labels = vec![m["text"].as_str().unwrap_or_default().to_owned()];
     labels.extend(list("files").map(|f| f["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(attachment).to_owned()));
     labels.extend(list("agents").filter_map(|a| a["name"].as_str()).map(|n| format!("@{n}")));

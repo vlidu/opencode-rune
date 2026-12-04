@@ -6,8 +6,6 @@
 //! Authorization header.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::io::{BufRead, BufReader, Read};
-#[cfg(not(target_arch = "wasm32"))]
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
@@ -23,7 +21,7 @@ use crate::wire_error::{WireError, WireKind};
 mod automations;
 pub mod browser_rpc;
 mod downloads;
-mod http;
+pub(crate) mod http;
 mod hub;
 mod ids;
 mod jobs;
@@ -40,9 +38,10 @@ mod preview;
 pub use preview::{PreviewAbort, PreviewHttpHead};
 #[cfg(not(target_arch = "wasm32"))]
 mod reach;
+pub mod rewrite;
+mod sse;
 #[cfg(not(target_arch = "wasm32"))]
 mod streams;
-pub mod rewrite;
 mod upload;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
@@ -80,7 +79,7 @@ impl Server {
 }
 pub use upload::UploadError;
 pub use wire::{FlagsOutcome, Incoming, Request, Ticket, TicketKind, Write};
-pub use worker::{connect, connect_with_idle};
+pub use worker::{SESSION_INDEX_LIMIT, SESSION_INDEX_PATH, connect, connect_with_idle};
 
 pub const DEFAULT_SERVER: &str = "http://127.0.0.1:4096";
 
@@ -354,7 +353,10 @@ impl Server {
     /// `expect` names. Anything else is an error, so the prompt's outbox row stays.
     pub(crate) fn write_bytes(&self, path: &str, body: Vec<u8>, expect: Expect) -> Result<Value, WireError> {
         rune::marks::mark("net.sending");
-        let answer = self.exchange("POST", path, Some(&body), Some(Duration::from_secs(15)), &[])?;
+        // `POST /api/session/:id/command` runs until completion (`packages/app/src/composer/submit.ts`);
+        // only prompt admission carries the 15 s cap.
+        let timeout = matches!(expect, Expect::Prompt(_)).then_some(Duration::from_secs(15));
+        let answer = self.exchange("POST", path, Some(&body), timeout, &[])?;
         let status = answer.status;
         let (v, _, _) = answer.json("POST", path)?;
         let what = match (expect, v["data"]["id"].as_str()) {
@@ -368,13 +370,13 @@ impl Server {
 
     /// `write`, waiting up to `timeout` for the reply.
     pub(crate) fn write_within(&self, method: &'static str, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value, WireError> {
-        self.write_raw(method, path, body.map(|b| b.to_string().into_bytes()), timeout)
+        self.write_raw(method, path, body.map(|b| b.to_string().into_bytes()), Some(timeout))
     }
 
     /// A write that counts only when OpenCode answers it: never a redirect followed to a sign-in
     /// page, never a 200 that isn't OpenCode's JSON (`http::Answer::json`).
-    fn write_raw(&self, method: &'static str, path: &str, body: Option<Vec<u8>>, timeout: Duration) -> Result<Value, WireError> {
-        let answer = self.exchange(method, path, body.as_deref(), Some(timeout), &[])?;
+    pub(crate) fn write_raw(&self, method: &'static str, path: &str, body: Option<Vec<u8>>, timeout: Option<Duration>) -> Result<Value, WireError> {
+        let answer = self.exchange(method, path, body.as_deref(), timeout, &[])?;
         Ok(answer.json(method, path)?.0)
     }
 
@@ -405,6 +407,11 @@ impl Server {
     /// Sends what [`Server::prepare`] made: the agent and model switches, then the prompt.
     pub fn send_prepared(&self, session: &str, prompt: &Prompt, request: Prepared) -> Result<Option<String>, WireError> {
         self.apply_choice(session, prompt)?;
+        self.post_prepared(session, prompt, request)
+    }
+
+    /// Posts the already-prepared command or prompt body after [`Self::apply_choice`].
+    pub(crate) fn post_prepared(&self, session: &str, prompt: &Prompt, request: Prepared) -> Result<Option<String>, WireError> {
         match request {
             Prepared::Command(body) => self.write_bytes(&format!("/api/session/{session}/command"), body, Expect::Command).map(|_| None),
             Prepared::Prompt(body) => {
@@ -414,10 +421,11 @@ impl Server {
             }
         }
     }
+
     /// Desktop's `applySelection`: a prompt that runs now (a steer, or any prompt to an idle
     /// session) switches the session's agent, then its model, before it's admitted. A queued one
     /// mustn't reconfigure the turn it waits behind, so it only records its choice.
-    fn apply_choice(&self, session: &str, prompt: &Prompt) -> Result<(), WireError> {
+    pub(crate) fn apply_choice(&self, session: &str, prompt: &Prompt) -> Result<(), WireError> {
         if prompt.delivery == Some(Delivery::Queue) {
             return Ok(());
         }
@@ -439,19 +447,10 @@ impl Server {
     /// default.
     pub fn switch_model(&self, session: &str, m: &model::ModelRef) -> Result<(), WireError> {
         let mut v = serde_json::json!({ "id": m.id, "providerID": m.provider });
-        if !m.variant.is_empty() {
+        if !m.variant.is_empty() && m.variant != "default" {
             v["variant"] = m.variant.clone().into();
         }
         self.write("POST", &format!("/api/session/{session}/model"), Some(serde_json::json!({ "model": v }))).map(|_| ())
-    }
-
-    /// Runs `command` in the session's directory; the server reports it as `shell.*` events.
-    pub fn shell(&self, session: &str, id: Option<&str>, command: &str) -> Result<(), WireError> {
-        let mut body = serde_json::json!({ "command": command });
-        if let Some(id) = id {
-            body["id"] = id.into();
-        }
-        self.write("POST", &format!("/api/session/{session}/shell"), Some(body)).map(|_| ())
     }
 
     /// `decision`: `once`, `always` or `reject`.
@@ -495,12 +494,6 @@ impl Server {
         self.write("POST", &format!("/api/session/{session}/background"), None).map(|_| ())
     }
 
-    /// `session.compact`: asks the server to summarize the session now. It admits the compaction
-    /// to the session's inbox, steering a running turn as Desktop's does.
-    pub fn compact(&self, session: &str) -> Result<(), WireError> {
-        self.write("POST", &format!("/api/session/{session}/compact"), Some(serde_json::json!({}))).map(|_| ())
-    }
-
     pub fn create_session(&self, directory: &str) -> Result<SessionInfo, WireError> {
         self.create(serde_json::json!({ "location": { "directory": directory } }))
     }
@@ -514,7 +507,7 @@ impl Server {
         }
         if let Some(m) = model {
             body["model"] = serde_json::json!({ "id": m.id, "providerID": m.provider });
-            if !m.variant.is_empty() {
+            if !m.variant.is_empty() && m.variant != "default" {
                 body["model"]["variant"] = m.variant.clone().into();
             }
         }
@@ -565,8 +558,7 @@ impl Server {
     /// `worktree.remove`, forced: deletes the worktree `directory` of `project` and every file in
     /// it, waiting up to two minutes (Desktop's `WORKSPACE_REMOVE_TIMEOUT_MS`).
     pub fn remove_worktree(&self, project: &str, directory: &str) -> Result<(), WireError> {
-        let body = serde_json::json!({ "projectID": project, "directory": directory, "force": true });
-        self.write_within("DELETE", "/api/worktree", Some(body), Duration::from_secs(120)).map(|_| ())
+        self.remove_worktree_force(project, directory, true)
     }
 
     /// `StartInNewWorktree`: the worktree, then `start_as` in it.
@@ -623,40 +615,8 @@ impl Server {
         Ok((location, projects))
     }
 
-    /// `session.update` with a title: the body is `{"title": …}` and nothing else.
-    pub fn rename_session(&self, session: &str, title: &str) -> Result<(), WireError> {
-        self.write("PATCH", &format!("/api/session/{session}"), Some(serde_json::json!({ "title": title }))).map(|_| ())
-    }
-
     pub fn delete_session(&self, session: &str) -> Result<(), WireError> {
         self.write("DELETE", &format!("/api/session/{session}"), None).map(|_| ())
-    }
-
-    /// What Desktop's Export saves: `{ info, messages }`, the messages oldest first in pages of
-    /// 200, with the file name it gives it.
-    pub fn export_session(&self, session: &str) -> Result<(String, String), WireError> {
-        let get = |path: &str| self.get_json(path, None, Duration::from_secs(60)).map(|(v, _)| v);
-        let v = get(&format!("/api/session/{session}"))?;
-        let info = v.get("data").unwrap_or(&v).clone();
-        let mut messages = Vec::new();
-        let mut cursor: Option<String> = None;
-        loop {
-            // A cursor carries its order; the server refuses both together.
-            let path = match &cursor {
-                Some(c) => format!("/api/session/{session}/message?limit=200&cursor={}", encode_component(c)),
-                None => format!("/api/session/{session}/message?limit=200&order=asc"),
-            };
-            let mut page = get(&path)?;
-            let Some(rows) = page["data"].as_array_mut() else { return Err(WireError::new("GET", &path, WireKind::Shape("missing message list".into()))); };
-            messages.append(rows);
-            cursor = page["cursor"]["next"].as_str().map(str::to_owned);
-            if cursor.is_none() {
-                break;
-            }
-        }
-        let name = export_filename(&info, session);
-        let json = serde_json::to_string_pretty(&serde_json::json!({ "info": info, "messages": messages })).map_err(|e| WireError::new("GET", &format!("/api/session/{session}/message"), WireKind::Other(e.to_string())))?;
-        Ok((name, json))
     }
 
     pub fn cancel_inbox(&self, session: &str, item: &str) -> Result<(), WireError> {
@@ -686,115 +646,4 @@ impl Server {
         out.extend(self.pending_forms(session).unwrap_or_default());
         out
     }
-
-    /// Reads `stream` as `epoch` (`packages/client/src/solid/connection.ts`): 2 s connect/header
-    /// timeout, `stream.idle` (45 s) read timeout, gated on `server.connected`.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn events(&self, stream: &streams::Stream, epoch: u64, state: &mut worker::StreamState) -> Result<(), WireError> {
-        use crate::wire_error::{read_failure, transport};
-        use worker::{Handshake, StreamEffect, StreamEvent, stream_step};
-        let down = |kind: WireKind| WireError::new("GET", "/api/event", kind);
-        let config = net_trust::agent_config_for(&self.base)
-            .timeout_resolve(Some(worker::CONNECT_TIMEOUT))
-            .timeout_connect(Some(worker::CONNECT_TIMEOUT))
-            .timeout_recv_response(Some(worker::CONNECT_TIMEOUT))
-            .timeout_per_read(Some(stream.idle))
-            .http_status_as_error(false).max_redirects(0);
-        let agent: ureq::Agent = if http::loopback(&self.base) { config.proxy(None) } else { config }.build().into();
-        let mut req = agent.get(format!("{}/api/event", self.base)).header("Accept", "text/event-stream");
-        if let Some(a) = &self.auth {
-            req = req.header("Authorization", a);
-        }
-        let mut resp = req.call().map_err(|e| down(transport(e)))?;
-        let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
-        if resp.status().as_u16() != 200 {
-            let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_owned);
-            let body = resp.body_mut().with_config().limit(64 << 10).read_to_vec().unwrap_or_default();
-            let answer = http::Answer { status: resp.status().as_u16(), content_type, location, body, first_byte: Instant::now() };
-            return Err(answer.json("GET", "/api/event").err().unwrap_or_else(|| down(WireKind::Shape("an empty answer".into()))));
-        }
-        if !content_type.trim_start().to_ascii_lowercase().starts_with("text/event-stream") {
-            return Err(down(WireKind::NotOpenCode { status: 200, what: http::kind_of(&content_type, false) }));
-        }
-        let mut reader = BufReader::new(resp.into_body().into_reader());
-        let mut line = String::new();
-        loop {
-            if !stream.live(epoch) {
-                stream_step(state, StreamEvent::Closed);
-                return Ok(());
-            }
-            let shrink = line.len() <= 64 * 1024 && line.capacity() > 256 * 1024;
-            line.clear();
-            if shrink {
-                line.shrink_to(64 * 1024);
-            }
-            let limit = 32 << 20;
-            let read = (&mut reader).take(limit + 1).read_line(&mut line).map_err(|e| down(read_failure(e)))?;
-            if read == 0 { break; }
-            if read as u64 > limit { return Err(down(WireKind::TooLarge { limit, length: None })); }
-            stream.heard();
-            let Some(event) = event_line(line.trim_end_matches(['\r', '\n'])) else { continue };
-            let connected = matches!(&event, Incoming::Event { ty, .. } if ty == "server.connected");
-            let mut pending_frame = Some(event);
-            let mut delivered = false;
-            for effect in stream_step(state, StreamEvent::Frame { connected, now: Instant::now() }) {
-                match effect {
-                    StreamEffect::DeliverHandshake(h) => {
-                        let msg = match h {
-                            Handshake::Opened => Incoming::Opened,
-                            Handshake::Reconnected => Incoming::Reconnected,
-                        };
-                        if stream.inbox.send(msg).is_err() {
-                            stream_step(state, StreamEvent::Closed);
-                            return Ok(());
-                        }
-                        delivered = true;
-                    }
-                    StreamEffect::DeliverFrame => {
-                        if let Some(msg) = pending_frame.take() {
-                            if stream.inbox.send(msg).is_err() {
-                                stream_step(state, StreamEvent::Closed);
-                                return Ok(());
-                            }
-                            delivered = true;
-                        }
-                    }
-                    StreamEffect::RejectHandshake(err) => return Err(err),
-                    _ => {}
-                }
-            }
-            if delivered {
-                (stream.wake)();
-            }
-        }
-        Err(down(WireKind::Dropped("the stream ended".into())))
-    }
-}
-
-/// One line of the event stream as the app hears it: a `data:` line's event, or nothing for a
-/// heartbeat, a comment or a line it can't read.
-fn event_line(line: &str) -> Option<Incoming> {
-    let data = line.strip_prefix("data:")?;
-    let mut v = serde_json::from_str::<Value>(data.trim()).ok()?;
-    let ty = v["type"].as_str().unwrap_or("").to_owned();
-    if ty.is_empty() || ty == "server.heartbeat" {
-        return None;
-    }
-    let mut data = v["data"].take();
-    // Compaction and notice events keep `eventID`; execution events use `executionEventID` for sound dedup.
-    if let Some(id) = v["id"].as_str() {
-        if ty.starts_with("session.compaction.") || crate::model::is_notice_event(&ty) { data["eventID"] = id.into(); }
-        else if ty.starts_with("session.execution.") { data["executionEventID"] = id.into(); }
-    }
-    // When a request was asked, for the inbox's waiting age.
-    if ty.starts_with("session.execution.") || matches!(ty.as_str(), "session.created" | "permission.asked" | "form.created" | "session.archived") {
-        data["eventCreated"] = v["created"].clone();
-    }
-    // The location an event is about (a branch change's folder, the location `location.shutdown`
-    // evicted, a location-scoped catalog update).
-    let location = v["location"].take();
-    if !location.is_null() && (data.is_object() || data.is_null()) {
-        data["eventLocation"] = location;
-    }
-    Some(Incoming::Event { ty, data })
 }

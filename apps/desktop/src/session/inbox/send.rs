@@ -70,12 +70,15 @@ impl App {
                 // The row `steer_first` will steer, from the key it shows under: none while a change
                 // is on its way or the first row is pending, so no flight launches for nothing.
                 if session_view::TimelineHost::smooth_timeline(self)
+                    && self.timeline_fx.ends.at_end(&id)
                     && let Some(first) = crate::queue::first_steerable(self, &id)
                 {
                     let from = crate::queue::row_key(self.kernel.slots.get(&crate::queue::QUEUE_OPS).get(&id), &first);
+                    tx.motion(opencode_ui::roll::SLIDE);
                     tx.follow_edge();
                     tx.unclipped_flights();
-                    tx.launch(from, format!("u-{}/bubble", first.id));
+                    let gate = session_view::TimelineHost::working_state(self).fades.launch(&first.id);
+                    tx.launch_gated(from, format!("u-{}/bubble", first.id), gate);
                 } else {
                     tx.instant();
                 }
@@ -160,6 +163,7 @@ impl App {
             return self.send_command(prompt, alternate, tx);
         }
         let quotes = prompt.comments.clone();
+        let stay_in_place = mode == SubmitMode::InPlace || !self.settings.scroll_to_bottom_on_submit;
         if let Route::Session { id, .. } = (*self.route).clone()
             && (self.busy(&id) || self.steers_waiting(&id))
         {
@@ -177,13 +181,12 @@ impl App {
             self.admit_with(&id, prompt, if queue { Delivery::Queue } else { Delivery::Steer }, queue_first);
             if queue {
                 // Sent in place, the reader stays where they are.
-                if session_view::TimelineHost::smooth_timeline(self) && mode != SubmitMode::InPlace {
+                if session_view::TimelineHost::smooth_timeline(self) && !stay_in_place {
                     tx.follow_edge();
                 }
-                if crate::view::shows_whole_prompt() {
-                    tx.launch(from.as_str(), format!("queued-{local}"));
-                }
-            } else if mode == SubmitMode::InPlace {
+                tx.motion(opencode_ui::roll::SLIDE);
+                tx.launch(from.as_str(), format!("queued-{local}"));
+            } else if stay_in_place {
                 session_view::composer::land_in_place(self, &id, &local, &from, tx);
             } else {
                 session_view::composer::land(self, &id, &local, &from, tx);
@@ -284,7 +287,7 @@ impl App {
         self.kernel.slots.get_mut(&crate::quote::QUOTE).take();
         // Like the TUI, sent comments go with the prompt (`submit.ts:413-417`).
         self.clear_line_comments(&id);
-        if mode == SubmitMode::InPlace {
+        if stay_in_place {
             session_view::composer::land_in_place(self, &id, &local, &from, tx);
         } else {
             session_view::composer::land(self, &id, &local, &from, tx);

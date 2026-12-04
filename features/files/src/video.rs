@@ -23,16 +23,37 @@ use crate::FilesHost;
 
 pub use opencode_kit::path::is_video;
 
+/// Open-codec web video containers (`.webm`, `.ogv`) that the embedded Chromium browser can
+/// decode natively (VP8/VP9/AV1, Opus/Vorbis/Theora) even when the OS native player cannot.
+pub fn is_open_web_video(path: &str) -> bool {
+    opencode_kit::path::basename(path)
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| {
+            !stem.is_empty() && (ext.eq_ignore_ascii_case("webm") || ext.eq_ignore_ascii_case("ogv"))
+        })
+}
+
 /// Builds the `/api/fs/read/...` path and lowercase file extension for downloading remote media
 /// via `Authorization` HTTP headers (never `auth_token` query parameters).
 pub fn remote_read_request(directory: &str, path: &str) -> (String, String) {
     use opencode_search::query::{encode_fs_path, percent_encode};
+    // Outside-workspace absolute paths are read with their own parent folder as the Location
+    // (`packages/app/src/workspaces/files/model.tsx:169-175`, `features/files/src/data.rs:97-102`).
+    let (directory, rel) = if let Some(rel) = opencode_kit::path::strip_dir(path, directory) {
+        (directory, rel)
+    } else if opencode_kit::path::is_absolute(path) {
+        let folder = opencode_kit::path::parent(path);
+        (if folder.is_empty() { "/" } else { folder }, opencode_kit::path::basename(path))
+    } else {
+        (directory, path)
+    };
+    let normalized = rel.replace('\\', "/");
     let req = format!(
         "/api/fs/read/{}?location%5Bdirectory%5D={}",
-        encode_fs_path(path),
+        encode_fs_path(&normalized),
         percent_encode(directory)
     );
-    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let ext = opencode_kit::path::basename(rel).rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     (req, ext)
 }
 
@@ -271,15 +292,6 @@ fn step_time_update(state: &mut TimeUpdate, event: TimeUpdateEvent) -> TimeUpdat
     }
 }
 
-/// Decode-failure fallback lifecycle for an open video clip.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum DecodeFallback {
-    #[default]
-    Active,
-    /// Decoding failed and the file has been handed off to ordinary file reading.
-    ReadingAsFile,
-}
-
 /// Snapshot of visible video presentation state used to detect discrete updates (end-of-stream,
 /// late metadata, mute/scrub/tick changes) without hashing idle deadlines or hidden timestamps.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -308,8 +320,6 @@ pub struct FileVideo {
     reported: Cell<Option<Presentation>>,
     /// The timeline under a drag: the clip time it points at.
     scrub: Cell<Scrub>,
-    /// Decode-failure handoff state (`poll`).
-    fallback: DecodeFallback,
     /// Keeps an authenticated remote download alive on disk until this player drops.
     #[cfg(not(target_arch = "wasm32"))]
     _temp_file: Option<opencode_kit::client::TempMediaFile>,
@@ -330,7 +340,6 @@ impl FileVideo {
             time_update: Cell::default(),
             reported: Cell::default(),
             scrub: Cell::new(Scrub::Idle),
-            fallback: DecodeFallback::Active,
             #[cfg(not(target_arch = "wasm32"))]
             _temp_file: None,
         }
@@ -506,7 +515,7 @@ fn video_mut<'a>(host: &'a mut dyn FilesHost, sid: &str, path: &str) -> Option<&
 
 /// Folds each open video's playback into its overlay, and moves a playing one's time on.
 pub fn poll(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
-    let mut instant_changed = false;
+    let mut loaded_changed = false;
     #[cfg(not(target_arch = "wasm32"))]
     while let Some((sid, path, attempt, res)) = host.files().auth_videos.take() {
         let waker = host.files().waker.clone();
@@ -525,7 +534,7 @@ pub fn poll(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
                     doc.set_binary(0);
                     ws.docs.insert(path.clone(), doc);
                     ws.videos.insert(path, clip);
-                    instant_changed = true;
+                    loaded_changed = true;
                 }
             }
             AuthVideoEffect::FallbackRead => {
@@ -533,27 +542,23 @@ pub fn poll(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
                     ws.docs.insert(path.clone(), wrap.doc(&path, ""));
                 }
                 crate::ops::read_file(host, &sid, &path, true);
-                instant_changed = true;
+                loaded_changed = true;
             }
             AuthVideoEffect::None | AuthVideoEffect::Spawn { .. } => {}
         }
     }
     if host.files().sessions.values().all(|ws| ws.videos.is_empty()) {
-        if instant_changed {
-            tx.instant();
+        if loaded_changed {
+            tx.animated();
         }
-        return instant_changed;
+        return loaded_changed;
     }
     let now = tx.clock();
     let mut overlay_changed = false;
     let mut state_changed = false;
-    let mut read = Vec::new();
-    for (sid, ws) in host.files().sessions.iter() {
-        for (path, v) in ws.videos.iter() {
+    for ws in host.files().sessions.values() {
+        for v in ws.videos.values() {
             v.flush_pending_seek();
-            if v.failed() && v.fallback == DecodeFallback::Active {
-                read.push((sid.clone(), path.clone()));
-            }
             let paused = !v.player.is_playing();
             let event = match (v.overlay.get(), v.player.state()) {
                 (Overlay::Loading, PlayerState::Loading) => None,
@@ -568,26 +573,15 @@ pub fn poll(host: &mut dyn FilesHost, tx: &mut Tx) -> bool {
             state_changed |= v.presentation_changed();
         }
     }
-    // A clip that can't play is read as the file it is, as Desktop shows a failed decode.
-    for (sid, path) in read {
-        if let Some(ws) = host.files_mut().sessions.get_mut(&sid) {
-            if let Some(v) = ws.videos.get_mut(&path) {
-                v.fallback = DecodeFallback::ReadingAsFile;
-            }
-            ws.docs.remove(&path);
-        }
-        crate::ops::ensure_file_loaded(host, &sid, &path);
-        instant_changed = true;
-    }
     if overlay_changed || state_changed {
         host.touch_files();
     }
-    if overlay_changed {
+    if overlay_changed || state_changed || loaded_changed {
+        // Playback ticks must not snap another feature's motion in the same frame.
+        // The time and scrubber keep their immediate updates in the controls subtree.
         tx.animated();
-    } else if state_changed || instant_changed {
-        tx.instant();
     }
-    overlay_changed || state_changed || instant_changed
+    overlay_changed || state_changed || loaded_changed
 }
 
 /// Toggles play/pause for the video at `(sid, path)`; returns `true` if a live video was toggled.

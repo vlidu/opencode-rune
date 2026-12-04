@@ -103,6 +103,15 @@ enum Due {
     FollowWait { id: String, generation: u64, attempt: u64 },
 }
 
+/// Per-window memory of the active session's capsule counts, used both to opt live count changes
+/// into `tx.animated()` and to keep initial `0 -> N` mounts free of internal group sub-wipes.
+#[derive(Default)]
+struct CapsuleTrack {
+    session: Option<String>,
+    counts: (usize, usize, usize),
+    was_visible: bool,
+}
+
 #[derive(Default)]
 pub struct Shells {
     running: Vec<Shell>,
@@ -115,6 +124,7 @@ pub struct Shells {
     /// The work the machine last heard of, so a change is told to it once.
     work: Work,
     timers: Vec<(i64, Due)>,
+    capsule_track: RefCell<CapsuleTrack>,
 }
 
 impl Shells {
@@ -132,6 +142,12 @@ impl Shells {
     pub fn push_running(&mut self, shell: Shell) {
         self.running.retain(|r| r.id != shell.id);
         self.running.push(shell);
+    }
+
+    /// Whether the capsule was already visible for `session` prior to the current commit.
+    pub(crate) fn capsule_seen(&self, session: &str) -> bool {
+        let t = self.capsule_track.borrow();
+        t.session.as_deref() == Some(session) && t.was_visible
     }
 
     /// Whether the activity list or a shell's panel is currently open.
@@ -250,8 +266,12 @@ pub fn event(host: &mut dyn SubagentsHost, ty: &str, data: &Value) -> bool {
         "shell.created" => {
             let info = &data["info"];
             let session = info["metadata"]["sessionID"].as_str().unwrap_or("");
-            let directory = data["location"]["directory"]
+            // `event_line()` copies top-level `location` into `data["eventLocation"]`
+            // (`crates/opencode-kit/src/client.rs`); fixtures may provide `data["location"]`.
+            let directory = data["eventLocation"]["directory"]
                 .as_str()
+                .filter(|d| !d.is_empty())
+                .or_else(|| data["location"]["directory"].as_str().filter(|d| !d.is_empty()))
                 .map(str::to_owned)
                 .or_else(|| host.session_info(session).map(|i| i.directory.clone()))
                 .unwrap_or_default();
@@ -273,6 +293,16 @@ pub fn event(host: &mut dyn SubagentsHost, ty: &str, data: &Value) -> bool {
     }
 }
 
+/// Whether `err` means the shell itself is gone (`ShellNotFoundError` on `GET /api/shell/:id/output`,
+/// `packages/server/src/handlers/shell.ts`) rather than a retryable `LocationNotFoundError` or transport error.
+fn is_shell_missing(err: &opencode_kit::wire_error::WireError) -> bool {
+    matches!(
+        &err.kind,
+        opencode_kit::wire_error::WireKind::Status { status: 404, tag: Some(tag), .. }
+            if tag == "ShellNotFoundError"
+    )
+}
+
 /// Executes a [`SubagentRequest`] off the UI thread against the live [`Server`].
 pub fn execute_request(srv: &Server, request: SubagentRequest) -> SubagentReply {
     match request {
@@ -285,12 +315,12 @@ pub fn execute_request(srv: &Server, request: SubagentRequest) -> SubagentReply 
         }
         SubagentRequest::ReadPanelOutput { id, directory, attempt, cursor } => {
             let path = format!("/api/shell/{}/output?{}&cursor={cursor}", encode_component(&id), location(&directory));
-            let page = srv.get(&path).map(|v| page_of(&v)).map_err(|e| e.status() == Some(404));
+            let page = srv.get(&path).map(|v| page_of(&v)).map_err(|e| is_shell_missing(&e));
             SubagentReply::PanelOutput { id, attempt, page }
         }
         SubagentRequest::ReadFollowOutput { id, directory, generation, attempt, cursor } => {
             let path = format!("/api/shell/{}/output?{}&cursor={cursor}", encode_component(&id), location(&directory));
-            let page = srv.get(&path).map(|v| page_of(&v)).map_err(|e| e.status() == Some(404));
+            let page = srv.get(&path).map(|v| page_of(&v)).map_err(|e| is_shell_missing(&e));
             SubagentReply::FollowOutput { id, generation, attempt, page }
         }
         SubagentRequest::LoadEnded { id, directory, attempt } => {
@@ -308,7 +338,7 @@ pub fn execute_request(srv: &Server, request: SubagentRequest) -> SubagentReply 
             SubagentReply::Ended { attempt, info }
         }
         SubagentRequest::Stop { attempt, target } => {
-            let cancel = |job: &str| srv.cancel_job(job).is_ok();
+            let cancel = |job: &str| matches!(srv.cancel_job(job), Ok(JobEndpoint::Supported(())));
             let ok = match target {
                 StopTarget::Shell { id, directory } => srv.write("DELETE", &format!("/api/shell/{}?{}", encode_component(&id), location(&directory)), None).is_ok(),
                 StopTarget::Subagent { session, interrupt, jobs } => {
@@ -358,6 +388,30 @@ pub fn apply_reply(host: &mut dyn SubagentsHost, reply: SubagentReply) {
         }
         SubagentReply::Jobs { attempt, result } => jobs::listed(host, attempt, result),
         SubagentReply::None => {}
+    }
+}
+
+/// Compares the active session's live capsule counts against the previous tick for this window.
+/// Returns `true` iff the same session's visible capsule counts changed (including `0 <-> N`),
+/// letting the host opt the commit into `tx.animated()` across all SSE/poll/held-shell paths.
+pub fn sync_capsule(host: &dyn SubagentsHost, active_session: Option<&str>) -> bool {
+    let now_counts = if host.background_activity_enabled() {
+        active_session.map_or((0, 0, 0), |id| crate::counts(host, id))
+    } else {
+        (0, 0, 0)
+    };
+    let mut t = host.shells().capsule_track.borrow_mut();
+    if t.session.as_deref() == active_session {
+        let prev_nonzero = t.counts.0 + t.counts.1 + t.counts.2 > 0;
+        let changed = t.counts != now_counts;
+        t.was_visible = prev_nonzero;
+        t.counts = now_counts;
+        changed
+    } else {
+        t.session = active_session.map(str::to_owned);
+        t.counts = now_counts;
+        t.was_visible = false;
+        false
     }
 }
 

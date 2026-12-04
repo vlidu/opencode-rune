@@ -32,6 +32,7 @@ mod narrow_story;
 mod peek_story;
 mod rhythm_stories;
 mod session;
+mod settings_window;
 pub(crate) mod server_unavailable;
 pub(crate) mod sidebar;
 pub(crate) mod tab_strip;
@@ -39,6 +40,7 @@ pub(crate) mod tab_preview;
 mod titlebar;
 
 pub(crate) use chrome::*;
+pub(crate) use settings_window::window_title as settings_window_title;
 pub(crate) use tab_strip::tab_strip;
 pub use composer::*;
 pub(crate) use draft::*;
@@ -66,10 +68,12 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     // A system contrast theme paints the app in its colours alone, whatever theme is picked.
     match cx.system_contrast() {
         Some(c) => crate::themes::set_active(crate::themes::contrast(&c)),
-        None => crate::themes::set_active(&s.settings.theme),
+        None => crate::themes::set_active(s.effective_theme_id()),
     }
     // macOS's Increase Contrast keeps the theme and draws its highlights as edges.
     crate::themes::set_raised_contrast(cx.system_increased_contrast());
+    let dilated = matches!(s.settings.text_renderer.mode(), Some(rune::FontSmoothing::On | rune::FontSmoothing::Windfoil));
+    opencode_ui::readability::set_frame(s.settings.readability(), dilated);
     s.appearance_state.motion.note_system(cx.system_reduced_motion());
     let p = pal(s.dark(cx));
     // Pages draw in the app's scheme, as Desktop's follow its `nativeTheme.themeSource`.
@@ -95,9 +99,13 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     // Timeline width sets the session column for everything this frame builds.
     session_view::style::set_content_w(session_view::TimelineHost::content_width(s));
     // The caption buttons line up with the titlebar row at every zoom; on macOS the traffic
-    // lights move to the layout's titlebar.
+    // lights move to the layout's titlebar (or the 42 pt Settings window bar, `opencode#67759`).
     if cfg!(target_os = "macos") {
-        cx.set_titlebar(mac_titlebar(layout, *s.zoom, chrome().bottom));
+        cx.set_titlebar(if s.window.is_settings() {
+            settings_mac_titlebar()
+        } else {
+            mac_titlebar(layout, *s.zoom, chrome().bottom)
+        });
     } else {
         cx.titlebar_height(titlebar_height(*s.zoom));
     }
@@ -130,6 +138,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
             cx.reduced_motion(*s.appearance_state.reduced_motion);
             crate::stories::page(s, p, st)
         }
+        None if s.window.is_settings() => settings_window::shell(s, cx),
         None => shell(s, cx),
     };
     inner = inner.children(s.kernel.overlay_dispatcher.render_all(s, cx));
@@ -425,15 +434,8 @@ pub(crate) fn project_or_dir(project: Option<&model::Project>, dir: &str) -> Str
 
 /// The sidebar as a region: a keystroke elsewhere builds none of it. Everything it shows is
 /// `Tracked` state it reads, but the palette, the chrome, the language (its direction) and the
-/// plugins' sidebar items, which are its inputs.
+/// plugins' sidebar items and measured scrollbar gutters, which are shared with its inner regions.
 fn sidebar_region(s: &App, p: &Pal) -> El {
-    let inputs = (
-        (p.theme, p.generation, p.dark),
-        format!("{:?}", chrome()),
-        opencode_i18n::locale().id(),
-        crate::plugin_host::surfaces_version(s),
-        crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:sidebar.header:", "slot:sidebar.section:", "titlebar:"]),
-        crate::keymap::overrides::version(),
-    );
+    let inputs = sidebar::region_inputs(s, p);
     rune::region_with("sidebar", inputs, || sidebar(s, p))
 }

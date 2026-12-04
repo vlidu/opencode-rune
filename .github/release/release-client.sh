@@ -23,6 +23,15 @@ SINGLE_LIMIT=$((95 * 1024 * 1024))
 PART_SIZE=90m
 PARALLEL=${RELEASE_PARALLEL:-4}
 ATTEMPTS=6
+# The service answers an upload only once it has hashed and stored the file, and
+# no bytes flow while it does; only this much silence counts as a stalled request.
+SILENCE=300
+# Finishing a multipart upload reads the whole file twice and writes it once
+# before the service answers, so it is timed as a whole instead.
+FINISH_TIME=600
+# Whole multipart uploads to try per file: the service forgets an upload as soon
+# as it starts finishing it, so a failed finish is never retried as such.
+UPLOADS=3
 
 die() { echo "release: $*" >&2; exit 1; }
 log() { echo "release: $*" >&2; }
@@ -40,14 +49,16 @@ trap 'rm -rf "$work"' EXIT
 # session; writes the body to <body file> and sets STATUS. Network failures,
 # 429 and 5xx are retried with exponential backoff; other answers return.
 request() {
-  local response=$1 attempt=1 delay=2 reason
+  local response=$1 attempt=1 delay=2 reason rc
   shift
   while :; do
-    if STATUS=$(curl -sS --config "$work/session.curl" --speed-limit 1024 --speed-time 60 -o "$response" -w '%{http_code}' "$@"); then
+    rc=0
+    STATUS=$(curl -sS --config "$work/session.curl" --connect-timeout 20 --speed-limit 1024 --speed-time "$SILENCE" -o "$response" -w '%{http_code}' "$@") || rc=$?
+    if [ "$rc" -eq 0 ]; then
       case "$STATUS" in 429 | 5??) ;; *) return 0 ;; esac
       reason="HTTP $STATUS: $(head -c 300 "$response")"
     else
-      reason="request failed"
+      reason="curl exit $rc"
     fi
     [ "$attempt" -lt "$ATTEMPTS" ] || die "giving up after $attempt attempts ($reason): ${*: -1}"
     log "attempt $attempt ($reason); retrying in ${delay}s: ${*: -1}"
@@ -73,7 +84,7 @@ session() {
   local oidc body attempt
   umask 077
   for attempt in 1 2 3 4; do
-    oidc=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$RELEASE" | jq -er .value) && break
+    oidc=$(curl -fsS --connect-timeout 20 --max-time 60 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$RELEASE" | jq -er .value) && break
     [ "$attempt" -lt 4 ] || die "could not get a GitHub OIDC token"
     sleep $((attempt * 2))
   done
@@ -83,35 +94,150 @@ session() {
   log "publish session for $1/$2/$3 until $(printf '%s' "$body" | jq -r .expires_at)"
 }
 
-# upload <app> <path> <name>: stores one file unless the service already has
-# exactly these bytes; refused by the service unless its sha256 matches.
+# content_length <headers>: extracts the final response block's Content-Length
+# portably across GNU awk, mawk, and BSD awk (handling optional whitespace).
+content_length() {
+  printf '%s' "$1" | tr -d '\r' | awk '
+    /^HTTP\// { v = "" }
+    { l = tolower($0) }
+    l ~ /^content-length:[ \t]*[0-9]+[ \t]*$/ { sub(/^content-length:[ \t]*/, "", l); sub(/[ \t]*$/, "", l); v = l }
+    END { print v }
+  '
+}
+
+# stored <app> <sha256> <name> <size>: whether the service already has exactly
+# these bytes (the stored key carries the sha256 the service computed).
+stored() {
+  local head_out length
+  head_out=$(curl -fsSI --connect-timeout 20 --max-time 60 --retry 3 "$RELEASE/$1/files/$2/$3" 2> /dev/null) || return 1
+  length=$(content_length "$head_out")
+  [ -n "$length" ] && [ "$length" = "$4" ]
+}
+
+# upload <app> <path> <name> <parts dir>: stores one file unless the service
+# already has exactly these bytes; refused by the service unless its sha256 matches.
 upload() {
-  local app=$1 path=$2 name=$3 sha256 size started id part chunk
+  local app=$1 path=$2 name=$3 parts=$4 sha256 size started attempt=1
   sha256=$(sha256_of "$path")
   size=$(size_of "$path")
-  if curl -fsSI --retry 3 "$RELEASE/$app/files/$sha256/$name" > /dev/null 2>&1; then
+  if stored "$app" "$sha256" "$name" "$size"; then
     log "already stored: $name ($sha256)"
     return
   fi
   started=$(date +%s)
   if [ "$size" -le "$SINGLE_LIMIT" ]; then
-    api -X PUT -H "x-checksum-sha256: $sha256" --data-binary @"$path" "$RELEASE/$app/files/$name" > /dev/null
+    single_upload "$app" "$path" "$name" "$sha256" "$size"
   else
-    id=$(api -X POST "$RELEASE/$app/files/$name?uploads" | jq -er .upload)
-    mkdir -p "$work/parts/$id"
-    split -b "$PART_SIZE" "$path" "$work/parts/$id/part."
-    part=1
-    for chunk in "$work/parts/$id"/part.*; do
-      api -X PUT --data-binary @"$chunk" "$RELEASE/$app/files/$name?upload=$id&part=$part" > /dev/null
-      part=$((part + 1))
+    trap 'rm -rf "$parts"' EXIT
+    mkdir -p "$parts"
+    split -b "$PART_SIZE" "$path" "$parts/part."
+    # A failed finish may still have stored the file; otherwise start a new upload.
+    until multipart "$app" "$name" "$sha256" "$parts"; do
+      stored "$app" "$sha256" "$name" "$size" && break
+      [ "$attempt" -lt "$UPLOADS" ] || die "giving up on $name after $attempt multipart uploads"
+      log "multipart upload $attempt of $name failed; starting a new one in $((attempt * 2))s"
+      sleep $((attempt * 2))
+      attempt=$((attempt + 1))
     done
-    api -X POST -H "x-checksum-sha256: $sha256" "$RELEASE/$app/files/$name?upload=$id" > /dev/null
+    rm -rf "$parts"
   fi
   log "uploaded $name ($size bytes, $sha256) in $(($(date +%s) - started))s"
 }
 
+# single_upload <app> <path> <name> <sha256> <size>: uploads a file <= SINGLE_LIMIT
+# with retry and a stored() check after transient failures so a lost response after
+# commit does not re-upload.
+single_upload() {
+  local app=$1 path=$2 name=$3 sha256=$4 size=$5 attempt=1 delay=2 reason rc resp
+  resp=$(mktemp "$work/response.XXXXXX") || die "could not create response file for $name"
+  while :; do
+    rc=0
+    STATUS=$(curl -sS --config "$work/session.curl" --connect-timeout 20 --speed-limit 1024 --speed-time "$SILENCE" -o "$resp" -w '%{http_code}' \
+      -X PUT -H "x-checksum-sha256: $sha256" --data-binary @"$path" "$RELEASE/$app/files/$name") || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      case "$STATUS" in
+        2??) rm -f "$resp"; return 0 ;;
+        408 | 429 | 5??) reason="HTTP $STATUS: $(head -c 300 "$resp")" ;;
+        *)
+          local body
+          body=$(head -c 1000 "$resp")
+          rm -f "$resp"
+          die "HTTP $STATUS: $body ($RELEASE/$app/files/$name)"
+          ;;
+      esac
+    else
+      reason="curl exit $rc"
+    fi
+    if stored "$app" "$sha256" "$name" "$size"; then
+      rm -f "$resp"
+      return 0
+    fi
+    if [ "$attempt" -ge "$ATTEMPTS" ]; then
+      rm -f "$resp"
+      die "giving up after $attempt attempts ($reason): $RELEASE/$app/files/$name"
+    fi
+    log "attempt $attempt ($reason); retrying in ${delay}s: $RELEASE/$app/files/$name"
+    sleep "$delay"
+    attempt=$((attempt + 1))
+    delay=$((delay * 2 > 60 ? 60 : delay * 2))
+  done
+}
+
+# multipart <app> <name> <sha256> <parts dir>: one multipart upload. Returns 1
+# when the service lost the upload or finishing it failed transiently. Runs as a
+# condition, where set -e is off, so every step checks for itself.
+multipart() {
+  local app=$1 name=$2 sha256=$3 id part=1 chunk resp finish_started rc body
+  id=$(api -X POST "$RELEASE/$app/files/$name?uploads" | jq -er '.upload | select(type == "string" and length > 0)') \
+    || die "could not start an upload of $name"
+  resp=$(mktemp "$work/response.XXXXXX") || die "could not create response file for $name"
+  for chunk in "$4"/part.*; do
+    [ -f "$chunk" ] || die "missing split chunk: $chunk"
+    request "$resp" -X PUT --data-binary @"$chunk" "$RELEASE/$app/files/$name?upload=$id&part=$part"
+    case "$STATUS" in
+      2??) ;;
+      404)
+        log "upload $id of $name expired at part $part"
+        rm -f "$resp"
+        return 1
+        ;;
+      *)
+        body=$(head -c 1000 "$resp")
+        rm -f "$resp"
+        die "HTTP $STATUS: $body ($name part $part)"
+        ;;
+    esac
+    part=$((part + 1))
+  done
+  [ "$part" -gt 1 ] || die "no split chunks for $name"
+  finish_started=$(date +%s)
+  rc=0
+  STATUS=$(curl -sS --config "$work/session.curl" --connect-timeout 20 --max-time "$FINISH_TIME" -o "$resp" -w '%{http_code}' \
+    -X POST -H "x-checksum-sha256: $sha256" "$RELEASE/$app/files/$name?upload=$id") || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    case "$STATUS" in
+      2??)
+        rm -f "$resp"
+        return 0
+        ;;
+      404 | 408 | 429 | 5??)
+        log "HTTP $STATUS finishing $name (upload $id) after $(($(date +%s) - finish_started))s: $(head -c 300 "$resp")"
+        ;;
+      *)
+        body=$(head -c 1000 "$resp")
+        rm -f "$resp"
+        die "HTTP $STATUS finishing $name (upload $id): $body"
+        ;;
+    esac
+  else
+    log "finishing $name (upload $id) failed: curl exit $rc after $(($(date +%s) - finish_started))s"
+  fi
+  rm -f "$resp"
+  return 1
+}
+
 publish() {
-  local app="" artifact="" release_file="" out="" verify=0 patches_file="" patches_dir="" targets=() existing_targets=() spec target path name rest sha256 size pinned='{}' patch_pinned='{}' channel version body manifest key queued=""
+  local app="" artifact="" release_file="" out="" verify=0 patches_file="" patches_dir="" targets=() existing_targets=() queued_files=() spec target path name rest sha256 size pinned='{}' patch_pinned='{}' channel version body manifest key queued="" queued_count=0 i
   while [ $# -gt 0 ]; do
     case "$1" in
       --app) app=$2; shift 2 ;;
@@ -153,9 +279,9 @@ publish() {
       [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] && [[ "$size" =~ ^[1-9][0-9]*$ ]] ||
       die "invalid --existing-target '$spec' (expected target=file=sha256=size)"
     local head_out actual_size
-    head_out=$(curl -fsSI --retry 3 "$RELEASE/$app/files/$sha256/$name") ||
+    head_out=$(curl -fsSI --connect-timeout 20 --max-time 60 --retry 3 "$RELEASE/$app/files/$sha256/$name") ||
       die "$target: existing file $name ($sha256) is not stored on $RELEASE/$app/files"
-    actual_size=$(printf '%s' "$head_out" | tr -d '\r' | awk 'BEGIN{IGNORECASE=1} /^content-length:[[:space:]]*[0-9]+[[:space:]]*$/ {v=$2} END{print v}')
+    actual_size=$(content_length "$head_out")
     [ "$actual_size" = "$size" ] || die "$target: stored $name has Content-Length '$actual_size', expected '$size'"
     pinned=$(printf '%s' "$pinned" | jq --arg target "$target" --arg file "$name" --arg sha256 "$sha256" --arg size "$size" \
       '.[$target] = {file: $file, sha256: $sha256, size: ($size | tonumber), existing: true}')
@@ -232,10 +358,13 @@ publish() {
     case " $queued " in *" $key "*) continue ;; esac
     queued="$queued $key"
     while [ "$(jobs -rp | wc -l)" -ge "$PARALLEL" ]; do wait -n || true; done
-    { upload "$app" "$upath" "$ufile" || touch "$work/failed"; } &
+    queued_count=$((queued_count + 1))
+    queued_files[$queued_count]=$ufile
+    # Each worker marks its own success, so a worker that dies in any way fails the publish.
+    { upload "$app" "$upath" "$ufile" "$work/parts/$queued_count"; touch "$work/uploaded.$queued_count"; } &
   done < <(jq -cn --argjson t "$pinned" --argjson p "$patch_pinned" '($t | .[] | select(.existing != true)), ($p | .[] | .[])')
   wait
-  [ ! -e "$work/failed" ] || die "an upload failed"
+  for ((i = 1; i <= queued_count; i++)); do [ -e "$work/uploaded.$i" ] || die "upload failed: ${queued_files[$i]}"; done
 
   body=$(jq --argjson pinned "$pinned" --argjson patches "$patch_pinned" \
     '. + {targets: ($pinned | to_entries | map({key: .key, value: ({file: .value.file, sha256: .value.sha256} + (if ($patches[.key] // [] | length) > 0 then {patches: ($patches[.key] | map(del(.size, .path)))} else {} end))}) | from_entries)}' "$release_file")
@@ -247,7 +376,7 @@ publish() {
       # A retried or repeated publish: only fall back to checking the live manifest on the
       # "already current" refusal so real 400 validation errors are never masked.
       grep -q 'is already the current release' "$work/published.json" || die "HTTP $STATUS publishing $version: $(head -c 1000 "$work/published.json")"
-      manifest=$(curl -fsS --retry 3 "$RELEASE/$app/$artifact/$channel.json") || die "HTTP $STATUS publishing $version: $(head -c 1000 "$work/published.json")"
+      manifest=$(curl -fsS --connect-timeout 20 --max-time 60 --retry 3 "$RELEASE/$app/$artifact/$channel.json") || die "HTTP $STATUS publishing $version: $(head -c 1000 "$work/published.json")"
       [ "$(printf '%s' "$manifest" | jq -r .release.version)" = "$version" ] || die "HTTP $STATUS publishing $version: $(head -c 1000 "$work/published.json")"
       log "$channel already has $version; checking it is these files"
       ;;
@@ -265,11 +394,11 @@ publish() {
       is_existing=$(printf '%s' "$expected" | jq -r '.existing // false')
       if [ "$is_existing" = true ]; then
         local head_out actual_size
-        head_out=$(curl -fsSI --retry 3 "$url") || die "$target: carried-forward file unreachable at $url"
-        actual_size=$(printf '%s' "$head_out" | tr -d '\r' | awk 'BEGIN{IGNORECASE=1} /^content-length:[[:space:]]*[0-9]+[[:space:]]*$/ {v=$2} END{print v}')
+        head_out=$(curl -fsSI --connect-timeout 20 --max-time 60 --retry 3 "$url") || die "$target: carried-forward file unreachable at $url"
+        actual_size=$(content_length "$head_out")
         [ "$actual_size" = "$(printf '%s' "$expected" | jq -r .size)" ] || die "$target: served Content-Length '$actual_size' differs from expected"
       else
-        curl -fsS --retry 3 -o "$work/served" "$url"
+        curl -fsS --connect-timeout 20 --speed-limit 1024 --speed-time 60 --retry 3 -o "$work/served" "$url"
         [ "$(sha256_of "$work/served")" = "$(printf '%s' "$expected" | jq -r .sha256)" ] || die "$target: the service serves different bytes at $url"
       fi
     fi
@@ -291,7 +420,7 @@ publish() {
       if [ "$verify" = 1 ]; then
         purl=$(printf '%s' "$pub_patch" | jq -r .url)
         case "$purl" in https://*) ;; *) purl="${RELEASE%/release}$purl" ;; esac
-        curl -fsS --retry 3 -o "$work/served-patch" "$purl"
+        curl -fsS --connect-timeout 20 --speed-limit 1024 --speed-time 60 --retry 3 -o "$work/served-patch" "$purl"
         [ "$(sha256_of "$work/served-patch")" = "$psha" ] || die "$target: the service serves different patch bytes at $purl"
       fi
     done < <(printf '%s' "$patch_pinned" | jq -c --arg t "$target" '.[$t][]?')

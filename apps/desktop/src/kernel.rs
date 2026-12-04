@@ -138,6 +138,10 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::new_worktree::WorkspaceToolsFeature);
     b.with_feature(&crate::tabs::groups::TabGroupsFeature);
     b.with_feature(&crate::tabs::sections::SidebarSectionsFeature);
+    b.with_feature(&crate::tabs::snooze::SnoozeFeature);
+    b.with_feature(&crate::tabs::strip_motion::StripMotionFeature);
+    b.with_feature(&crate::shell::view::sidebar::archived::ArchivedRowFeature);
+    b.with_feature(&crate::shell::navigation::NewNavigationFeature);
     b.with_feature(&crate::plugin_host::PluginHostFeature);
     b.register_overlay(
         OverlayRegistration::<App>::new("overlay.pickers")
@@ -269,6 +273,7 @@ pub fn build() -> Kernel<App> {
         .register_slot(&crate::events::STREAM_GAPS)
         .register_slot(&crate::speech::SPEECH)
         .register_slot(&crate::crash_notice::CRASH_NOTICE)
+        .register_slot(&crate::deep_links::LOOKUPS)
         .register_slot(&crate::export_logs::EXPORT_LOGS)
         .register_slot(&crate::key_sequence::SEQUENCE)
         .register_slot(&crate::servers::dialog::DIALOG)
@@ -276,7 +281,10 @@ pub fn build() -> Kernel<App> {
         .register_slot(&crate::servers::health::HEALTH_WAKE)
         .register_slot(&crate::plugin_host::native::embeds::EMBEDS)
         .register_slot(&crate::plugin_host::aux_windows::AUX_MANAGER)
-        .register_slot(&crate::plugin_host::aux_windows::AUX_HOST);
+        .register_slot(&crate::plugin_host::aux_windows::AUX_HOST)
+        .register_slot(&crate::popup::FALLBACK_SEQ);
+    #[cfg(feature = "stories")]
+    b.register_slot(&crate::stories::prototypes::status_activity::LAB);
     let kernel = b.build();
     crate::shortcuts::validate(&kernel.commands);
     kernel
@@ -314,8 +322,7 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         false
     });
     b.schedule(stage::INGEST_HYDRATE, "popup.poll", |s, _, tx| {
-        crate::popup::poll(s, tx);
-        false
+        crate::popup::poll(s, tx)
     });
 
     // The servers the window isn't checked out on: their launches, replies and streams.
@@ -475,9 +482,14 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
 
     // ── Phase 2: Derive ──────────────────────────────────────────────────────────────────────────
     b.schedule(stage::DERIVE_TIMELINE, "working.sync", |s, _, tx| {
-        crate::working::sync(s, tx)
+        let changed = crate::working::sync(s, tx);
+        if changed && let Some(sid) = s.active_session_id().map(str::to_owned) {
+            s.tail_moves(&sid);
+        }
+        changed
     });
     b.schedule(stage::DERIVE_TIMELINE, "timeline.dock_morph", |s, _, tx| {
+        session_view::dock::permission::sync(s);
         let asked = s.take_asked_dock_face();
         if s.dock_face() != asked {
             s.morph(tx);
@@ -493,7 +505,14 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     })
     .after("disclosure.poll");
     b.schedule(stage::DERIVE_TIMELINE, "line_reveal.poll", |s, now, tx| {
-        crate::line_reveal::poll(s, now, tx)
+        let changed = crate::line_reveal::poll(s, now, tx);
+        if changed && let Some(sid) = session_view::TimelineHost::active_session_id(s).map(str::to_owned) {
+            s.tail_moves(&sid);
+            if session_view::TimelineHost::smooth_timeline(s) {
+                tx.animated();
+            }
+        }
+        changed
     });
     b.schedule(stage::DERIVE_TIMELINE, "copied.poll", crate::copied::poll);
     b.schedule(stage::DERIVE_TIMELINE, "diagram.poll", crate::diagram::poll);

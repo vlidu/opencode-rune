@@ -1,7 +1,7 @@
 //! Automations screen (packages/app/src/automations/, opencode#66393 + #66635 + #66899).
 //!
 //! Shows where automations run (folder, project) and which session they wake, with
-//! pause/resume/delete controls, session links, and New automation draft creation.
+//! run now/pause/resume/delete controls, session links, and New automation draft creation.
 
 #![forbid(unsafe_code)]
 
@@ -86,10 +86,11 @@ pub(crate) static AUTOMATIONS: Slot<State> = Slot::new();
 /// Navigates to /automations or back to the prior tab / Home when already there
 /// (shell/tabs/tabs.tsx:872-892).
 pub fn toggle(s: &mut App, tx: &mut Tx) {
+    crate::shell::view::sidebar::archived::close(s);
     s.close_settings();
     if *s.route == Route::Automations {
         if let Some(uid) = s.gestures.home_return_tab.take()
-            && s.tabs.iter().any(|tab| tab.uid() == uid)
+            && s.tabs.iter().any(|tab| tab.uid() == uid && s.tab_visible(tab))
         {
             s.select_tab(&uid, tx);
             return;
@@ -106,6 +107,7 @@ pub fn toggle(s: &mut App, tx: &mut Tx) {
 
 /// Opens /automations directly (used by Home's utility nav, home/route.tsx:44).
 pub fn open(s: &mut App, tx: &mut Tx) {
+    crate::shell::view::sidebar::archived::close(s);
     s.close_settings();
     if let Some(cur) = s.current_tab() {
         *s.gestures.home_return_tab = Some(cur);

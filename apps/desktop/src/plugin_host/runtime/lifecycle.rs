@@ -1,8 +1,8 @@
 //! Plugin runtime lifecycle: stepping `Life`, `Trust`, and `Hot`, starting/stopping/reloading
-//! Luau VMs, delivering host signals, and the per-frame `poll` loop.
+//! PsychoScript VMs, delivering host signals, and the per-frame `poll` loop.
 
 use rune::Tx;
-use rune_luau::{Data, Script};
+use rune_psychoscript::{Data, ErrorKind, JsVal, LogLevel, Script};
 
 use super::boot::save_record;
 use super::{app_half, dormant, hot, plugin, sources, vm};
@@ -21,7 +21,7 @@ pub fn drive(app: &mut App, i: usize, event: LifeEvent) {
         match effect {
             LifeEffect::Start => start(app, i),
             LifeEffect::Stop(script) => stop(app, i, script),
-            LifeEffect::Report(e) => console::push(&app.plugins.list[i].manifest.id, rune_luau::LogLevel::Error, &e),
+            LifeEffect::Report(e) => console::push(&app.plugins.list[i].manifest.id, LogLevel::Error, &e),
         }
     }
     bump();
@@ -45,6 +45,14 @@ fn start(app: &mut App, i: usize) {
     start_loaded(app, i);
 }
 
+/// Folder name passed to `Sources::folder` for stack traces (disk directory name or plugin id).
+pub(super) fn plugin_folder(origin: &Origin, id: &str) -> String {
+    origin
+        .dir()
+        .and_then(|d| d.file_name())
+        .map_or_else(|| id.to_owned(), |n| n.to_string_lossy().into_owned())
+}
+
 /// The first piece of a dormant built-in's start in idle time (`dormant::poll`): its app half,
 /// when it has one that doesn't run yet and its values are in memory. True when it started it.
 pub(super) fn start_app_half(app: &mut App, id: &str) -> bool {
@@ -54,11 +62,11 @@ pub(super) fn start_app_half(app: &mut App, id: &str) -> bool {
     if app_half::runs(id) || !stores::answers_for(id) {
         return false;
     }
-    let files = p.origin.files();
-    let catalogs = p.origin.catalogs(&files);
+    let catalogs = p.origin.own_catalogs();
     let manifest = p.manifest.clone();
-    let sources = sources::scripts(&p.origin, &files, &manifest.id, &entry);
-    app_half::ensure(app, p.tier, &manifest, &files, catalogs, sources);
+    let folder = plugin_folder(&p.origin, &manifest.id);
+    let sources = p.origin.own_scripts(&folder, &entry);
+    app_half::ensure(app, p.tier, &manifest, catalogs, &p.origin, sources, None);
     true
 }
 
@@ -72,23 +80,48 @@ fn start_loaded(app: &mut App, i: usize) {
     {
         stores::set("plugin.pairing", "keepScreenActive", "true".to_owned());
     }
-    let files = app.plugins.list[i].origin.files();
+    let precompiled = app.plugins.list[i].precompiled.take();
     let p = &app.plugins.list[i];
-    let (id, manifest) = (p.manifest.id.clone(), p.manifest.clone());
-    let catalogs = p.origin.catalogs(&files);
+    let (id, manifest, origin, tier) = (
+        p.manifest.id.clone(),
+        p.manifest.clone(),
+        p.origin.clone(),
+        p.tier,
+    );
+    let catalogs = origin.own_catalogs();
     *p.half.catalogs.borrow_mut() = catalogs.clone();
-    sources::intern_icons(&id, &files);
+    sources::intern_origin_icons(&id, &origin);
+    let folder = plugin_folder(&origin, &id);
+    let sources = origin.own_scripts(&folder, &manifest.entry);
+    // Reuse a batch-precompiled bundle (from `boot::adopt`) or the running app half's cached
+    // bundle so two-half plugins (and second windows) compile each module at most once.
+    let compiled = match precompiled {
+        Some(c) => Ok(c),
+        None => match app_half::compiled_for(&id, &origin) {
+            Some(prev) => sources.compile_from(&prev),
+            None => sources.compile(),
+        },
+    };
     if let Some(entry) = &manifest.app {
-        app_half::ensure(app, p.tier, &manifest, &files, catalogs, sources::scripts(&p.origin, &files, &manifest.id, entry));
+        let already_running = compiled
+            .as_ref()
+            .ok()
+            .map_or_else(|| app_half::runs(&id), |c| app_half::upgrade_compiled(&id, &origin, c));
+        if !already_running {
+            let app_compiled = compiled.as_ref().ok().and_then(|c| c.with_entry(entry).ok());
+            let app_sources = if app_compiled.is_some() {
+                sources.clone().entry(entry)
+            } else {
+                origin.own_scripts(&folder, entry)
+            };
+            app_half::ensure(app, tier, &manifest, catalogs, &origin, app_sources, app_compiled);
+        }
     }
-    let folder = p
-        .origin
-        .dir()
-        .and_then(|d| d.file_name())
-        .map_or_else(|| id.clone(), |n| n.to_string_lossy().into_owned());
-    let sources = sources::scripts(&p.origin, &files, &folder, &manifest.entry);
-    let options = vm::options(p.half.clone());
-    let script = cx::enter(app, || Script::with_options(&id, sources, options));
+    let options = vm::options(app.plugins.list[i].half.clone());
+    let script = cx::enter(app, || match compiled {
+        Ok(c) => Script::with_compiled(&id, sources, c, options),
+        Err(_) => Script::with_options(&id, sources, options),
+    });
     if let Some(w) = app.plugins.waker.clone() {
         script.set_waker(w);
     }
@@ -108,7 +141,7 @@ fn start_loaded(app: &mut App, i: usize) {
     crate::plugin_host::native::custom_diff::reap_plugin(app, &id, vm);
     crate::plugin_host::ui::virtual_list::clear_plugin(app, &id);
     app.plugins.clear_model_badges(&id, vm);
-    let timed_out = script.error().is_some_and(|e| e.kind == rune_luau::ErrorKind::Timeout);
+    let timed_out = script.error().is_some_and(|e| e.kind == ErrorKind::Timeout);
     let event = match (script.error(), adopted) {
         (None, true) => LifeEvent::Started(script),
         (error, _) => {
@@ -159,7 +192,7 @@ fn restart_later(app: &mut App, id: &str) {
     }
     *n += 1;
     restarts.due.push((id.to_owned(), at));
-    console::push(id, rune_luau::LogLevel::Warn, "its start ran out of time; starting it again");
+    console::push(id, LogLevel::Warn, "its start ran out of time; starting it again");
     // A frame soon, whose poll sets the wake for the restart.
     if let Some(w) = app.plugins.waker.clone() {
         w();
@@ -199,17 +232,11 @@ fn fire_disposing(app: &App, half: &plugin::Half, script: &Script, reason: openc
     let fire = half.fire.borrow().get(&vm).cloned();
     let signal = half.signals.borrow().get(&(vm, "ctx.Disposing".to_owned())).cloned();
     if let (Some(fire), Some(signal)) = (fire, signal) {
-        let reason_str = reason.as_str().to_owned();
+        let reason_str = reason.as_str();
         cx::enter(app, || {
-            let values = script.with_lua(|lua| {
-                let mut v = mlua::MultiValue::new();
-                v.push_back(signal.clone());
-                v.push_back(mlua::IntoLua::into_lua(reason_str, lua)?);
-                Ok::<_, mlua::Error>(v)
-            });
-            if let Some(Ok(values)) = values {
-                script.spawn_fn(&fire, values, None).ok();
-            }
+            script
+                .spawn_fn_with(&fire, move |ctx| vec![signal.val(ctx), ctx.new_str(reason_str)], None)
+                .ok();
         });
     }
 }
@@ -294,7 +321,7 @@ pub fn reload(app: &mut App, i: usize, prepared: Option<hot::Prepared>) {
                     let Some(i) = app.plugins.find(&id) else { return };
                     match prepared {
                         Ok(prep) => reload(app, i, Some(prep)),
-                        Err(e) => console::push(&id, rune_luau::LogLevel::Error, &e),
+                        Err(e) => console::push(&id, LogLevel::Error, &e),
                     }
                     tx.instant();
                 }));
@@ -303,7 +330,7 @@ pub fn reload(app: &mut App, i: usize, prepared: Option<hot::Prepared>) {
         }
         None => match hot::prepare(&p.origin, &p.manifest) {
             Ok(prep) => prep,
-            Err(e) => return console::push(&p.manifest.id, rune_luau::LogLevel::Error, &e),
+            Err(e) => return console::push(&p.manifest.id, LogLevel::Error, &e),
         },
     };
     // A folder plugin runs from what was read now; one from outside the app runs it only under an
@@ -311,6 +338,8 @@ pub fn reload(app: &mut App, i: usize, prepared: Option<hot::Prepared>) {
     if let Origin::Dir { dir, .. } = &p.origin {
         app.plugins.list[i].origin = Origin::Dir { dir: dir.clone(), files: prepared.files.clone().into() };
     }
+    // Always discard any boot-time precompiled bundle on reload so disk edits recompile fresh.
+    app.plugins.list[i].precompiled = None;
     if app.plugins.list[i].tier.needs_trust() {
         step_trust(app, i, TrustEvent::FilesChanged(prepared.hash.clone()));
         if !app.plugins.list[i].trust.allows() {
@@ -376,10 +405,9 @@ fn finish_adopted(app: &mut App, i: usize, vm: Option<u64>, tx: Option<&mut Tx>)
     }
 }
 
-/// Adopts a VM swapped in by `rune-luau`'s error-card Reload button (`reload_from_card`), which
-/// runs inside `ScriptOptions::around` instead of `lifecycle::reload`. Without this adoption,
-/// `half.contribs` keeps the previous VM's `mlua::Function` handles and the next render passes
-/// the new VM's values into them, panicking inside `mlua`.
+/// Adopts a VM swapped in by `rune-psychoscript`'s error-card Reload button (`reload_from_card`),
+/// which runs inside `ScriptOptions::around` instead of `lifecycle::reload`. Without this
+/// adoption, `half.contribs` keeps the previous VM's `JsFn` handles instead of the new VM's.
 pub(super) fn adopt_card_reload(app: &mut App, half: &std::rc::Rc<plugin::Half>, mut tx: Option<&mut Tx>) {
     let Some(i) = app.plugins.list.iter().position(|p| std::rc::Rc::ptr_eq(&p.half, half)) else {
         half.made.borrow_mut().take();
@@ -459,7 +487,7 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
                     }
                 }
                 HotEffect::Swap(prepared) => reload(app, i, Some(*prepared)),
-                HotEffect::Report(e) => console::push(&app.plugins.list[i].manifest.id, rune_luau::LogLevel::Error, &e),
+                HotEffect::Report(e) => console::push(&app.plugins.list[i].manifest.id, LogLevel::Error, &e),
             }
             changed = true;
         }
@@ -495,7 +523,7 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
         let active_srv = (!caught.is_empty() || !events.is_empty())
             .then(|| services::session::server_id(crate::servers::runtime::active(app)));
         for (srv, ty, data) in caught.iter().chain(&events) {
-            let listeners: Vec<mlua::Value> = half
+            let listeners: Vec<JsVal> = half
                 .events
                 .borrow()
                 .iter()
@@ -572,7 +600,7 @@ pub fn poll(app: &mut App, fresh: bool, tx: &mut Tx) -> bool {
 }
 
 /// Fires `signal` of plugin `i`'s running VM with `args` (a list is spread).
-fn fire_value(app: &App, i: usize, signal: mlua::Value, args: Data) -> bool {
+fn fire_value(app: &App, i: usize, signal: JsVal, args: Data) -> bool {
     let p = &app.plugins.list[i];
     let (Some(script), Some(vm)) = (p.script(), p.script().and_then(Script::vm_id)) else { return false };
     let Some(fire) = p.half.fire.borrow().get(&vm).cloned() else { return false };
@@ -581,32 +609,40 @@ fn fire_value(app: &App, i: usize, signal: mlua::Value, args: Data) -> bool {
         other => vec![other],
     };
     cx::enter(app, || {
-        let mut values = mlua::MultiValue::new();
-        values.push_back(signal);
-        let converted = script.with_lua(|lua| args.into_iter().map(|a| mlua::IntoLua::into_lua(a, lua)).collect::<mlua::Result<Vec<_>>>());
-        if let Some(Ok(items)) = converted {
-            values.extend(items);
-        }
-        script.spawn_fn(&fire, values, None).is_ok()
+        script
+            .spawn_fn_with(
+                &fire,
+                move |ctx| {
+                    let mut vals = Vec::with_capacity(1 + args.len());
+                    vals.push(signal.val(ctx));
+                    for item in &args {
+                        vals.push(item.to_val(ctx));
+                    }
+                    vals
+                },
+                None,
+            )
+            .is_ok()
     })
 }
 
-/// Fires a WebSocket signal on plugin `i`, converting binary frames directly into Luau `buffer`.
-fn fire_ws(app: &App, i: usize, signal: mlua::Value, payload: opencode_plugin_runtime::websocket::WsPayload) -> bool {
+/// Fires a WebSocket signal on plugin `i`, converting binary frames directly into JS `Uint8Array`.
+fn fire_ws(app: &App, i: usize, signal: JsVal, payload: opencode_plugin_runtime::websocket::WsPayload) -> bool {
     let p = &app.plugins.list[i];
     let (Some(script), Some(vm)) = (p.script(), p.script().and_then(Script::vm_id)) else { return false };
     let Some(fire) = p.half.fire.borrow().get(&vm).cloned() else { return false };
     cx::enter(app, || {
-        let converted = script.with_lua(|lua| {
-            let mut values = mlua::MultiValue::new();
-            values.push_back(signal.clone());
-            values.extend(payload.into_lua_args(lua)?);
-            Ok::<_, mlua::Error>(values)
-        });
-        match converted {
-            Some(Ok(values)) => script.spawn_fn(&fire, values, None).is_ok(),
-            _ => false,
-        }
+        script
+            .spawn_fn_with(
+                &fire,
+                move |ctx| {
+                    let mut vals = vec![signal.val(ctx)];
+                    vals.extend(payload.into_js_args(ctx));
+                    vals
+                },
+                None,
+            )
+            .is_ok()
     })
 }
 
@@ -677,7 +713,7 @@ pub fn step_trust(app: &mut App, i: usize, event: TrustEvent) {
                 app.plugins.trusted.remove(&id);
             }
             TrustEffect::Load => drive(app, i, LifeEvent::Load),
-            TrustEffect::Report(e) => console::push(&id, rune_luau::LogLevel::Error, &e),
+            TrustEffect::Report(e) => console::push(&id, LogLevel::Error, &e),
         }
     }
 }

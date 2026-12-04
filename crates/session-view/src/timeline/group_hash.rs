@@ -23,21 +23,23 @@ struct SessionCache {
     version: u64,
     edits: bool,
     script_diffs: bool,
+    flatten_cm: bool,
     len: usize,
     first_id: Option<String>,
     last_id: Option<String>,
     per_msg: Vec<Option<u64>>,
-    /// Cached range hash keyed by `range.start -> (range.end, hash)` so growing turns replace
-    /// their previous prefix entry instead of accumulating stale `(start, end)` keys.
-    ranges: HashMap<usize, (usize, u64)>,
+    /// Cached range hash keyed by `(range.start, group) -> (range.end, hash)` so growing
+    /// groups/turns replace their previous prefix instead of accumulating stale ranges.
+    ranges: HashMap<(usize, bool), (usize, u64)>,
 }
 
 impl SessionCache {
-    fn new(version: u64, edits: bool, script_diffs: bool, t: &Transcript) -> Self {
+    fn new(version: u64, edits: bool, script_diffs: bool, flatten_cm: bool, t: &Transcript) -> Self {
         Self {
             version,
             edits,
             script_diffs,
+            flatten_cm,
             len: t.messages.len(),
             first_id: t.messages.first().map(|m| m.id().to_owned()),
             last_id: t.messages.last().map(|m| m.id().to_owned()),
@@ -46,10 +48,11 @@ impl SessionCache {
         }
     }
 
-    fn reset(&mut self, version: u64, edits: bool, script_diffs: bool, t: &Transcript) {
+    fn reset(&mut self, version: u64, edits: bool, script_diffs: bool, flatten_cm: bool, t: &Transcript) {
         self.version = version;
         self.edits = edits;
         self.script_diffs = script_diffs;
+        self.flatten_cm = flatten_cm;
         self.len = t.messages.len();
         self.first_id = t.messages.first().map(|m| m.id().to_owned());
         self.last_id = t.messages.last().map(|m| m.id().to_owned());
@@ -64,9 +67,9 @@ impl SessionCache {
             && self.last_id.as_deref() == t.messages.last().map(Message::id)
     }
 
-    fn get_range(&self, range: &Range<usize>) -> Option<u64> {
+    fn get_range(&self, range: &Range<usize>, group: bool) -> Option<u64> {
         self.ranges
-            .get(&range.start)
+            .get(&(range.start, group))
             .filter(|&&(end, _)| end == range.end)
             .map(|&(_, v)| v)
     }
@@ -78,16 +81,20 @@ thread_local! {
 
 /// Hash of the turn slice `range` of `t`, cached per session and incrementally updated when only
 /// the tail of `t` changed.
+/// `group`: the slice is a projected group's extent, not a whole turn. Its final text may be
+/// commentary before a tool outside the slice, so don't apply the final-answer shortcut to it.
 pub(super) fn of<S: TimelineHost>(
     s: &S,
     t: &Transcript,
     range: Range<usize>,
+    group: bool,
     detail: &crate::detail::Detail,
     script_diffs: bool,
+    flatten_cm: bool,
 ) -> u64 {
     let edits = script_diffs && detail.placement(crate::detail::Category::Edit) != crate::detail::Placement::Hidden;
     let Some(version) = s.transcript_version(&t.session) else {
-        return hash_uncached(&t.messages[range], edits, script_diffs);
+        return hash_uncached(&t.messages[range], edits, group);
     };
     CACHE.with(|cell| {
         let mut map = cell.borrow_mut();
@@ -97,9 +104,9 @@ pub(super) fn of<S: TimelineHost>(
         let entry = match map.entry(t.session.clone()) {
             Entry::Occupied(occ) => {
                 let entry = occ.into_mut();
-                let same_flags = entry.edits == edits && entry.script_diffs == script_diffs;
+                let same_flags = entry.edits == edits && entry.script_diffs == script_diffs && entry.flatten_cm == flatten_cm;
                 if same_flags && entry.version == version && entry.same_shape(t) {
-                    if let Some(v) = entry.get_range(&range) {
+                    if let Some(v) = entry.get_range(&range, group) {
                         return v;
                     }
                 } else if same_flags {
@@ -107,11 +114,11 @@ pub(super) fn of<S: TimelineHost>(
                         Some(usize::MAX) if entry.same_shape(t) => {
                             // Only another session (e.g. a running subagent) streamed between versions.
                             entry.version = version;
-                            if let Some(v) = entry.get_range(&range) {
+                            if let Some(v) = entry.get_range(&range, group) {
                                 return v;
                             }
                         }
-                        Some(usize::MAX) => entry.reset(version, edits, script_diffs, t),
+                        Some(usize::MAX) => entry.reset(version, edits, script_diffs, flatten_cm, t),
                         Some(at) if at == 0 || entry.first_id.as_deref() == t.messages.first().map(Message::id) => {
                             entry.per_msg.truncate(at.min(entry.per_msg.len()));
                             entry.per_msg.resize(t.messages.len(), None);
@@ -120,44 +127,44 @@ pub(super) fn of<S: TimelineHost>(
                             entry.len = t.messages.len();
                             entry.first_id = t.messages.first().map(|m| m.id().to_owned());
                             entry.last_id = t.messages.last().map(|m| m.id().to_owned());
-                            if let Some(v) = entry.get_range(&range) {
+                            if let Some(v) = entry.get_range(&range, group) {
                                 return v;
                             }
                         }
-                        _ => entry.reset(version, edits, script_diffs, t),
+                        _ => entry.reset(version, edits, script_diffs, flatten_cm, t),
                     }
                 } else {
-                    entry.reset(version, edits, script_diffs, t);
+                    entry.reset(version, edits, script_diffs, flatten_cm, t);
                 }
                 entry
             }
-            Entry::Vacant(vac) => vac.insert(SessionCache::new(version, edits, script_diffs, t)),
+            Entry::Vacant(vac) => vac.insert(SessionCache::new(version, edits, script_diffs, flatten_cm, t)),
         };
 
-        let last_tool = last_tool_in(&t.messages[range.clone()]);
+        let last_tool = (!group).then(|| last_tool_in(&t.messages[range.clone()])).flatten();
         let mut h = DefaultHasher::new();
         (range.end - range.start).hash(&mut h);
         for (rel, (slot, m)) in entry.per_msg[range.clone()].iter_mut().zip(&t.messages[range.clone()]).enumerate() {
-            let trailing_from = trailing_text_from(rel, last_tool);
+            let trailing_from = (!group).then(|| trailing_text_from(rel, last_tool)).flatten();
             let mh = if has_trailing_text(m, trailing_from) {
-                message_hash(m, edits, script_diffs, trailing_from)
+                message_hash(m, edits, trailing_from)
             } else {
-                *slot.get_or_insert_with(|| message_hash(m, edits, script_diffs, None))
+                *slot.get_or_insert_with(|| message_hash(m, edits, None))
             };
             mh.hash(&mut h);
         }
         let combined = h.finish();
-        entry.ranges.insert(range.start, (range.end, combined));
+        entry.ranges.insert((range.start, group), (range.end, combined));
         combined
     })
 }
 
-fn hash_uncached(messages: &[Message], edits: bool, script_diffs: bool) -> u64 {
-    let last_tool = last_tool_in(messages);
+fn hash_uncached(messages: &[Message], edits: bool, group: bool) -> u64 {
+    let last_tool = (!group).then(|| last_tool_in(messages)).flatten();
     let mut h = DefaultHasher::new();
     messages.len().hash(&mut h);
     for (rel, m) in messages.iter().enumerate() {
-        message_hash(m, edits, script_diffs, trailing_text_from(rel, last_tool)).hash(&mut h);
+        message_hash(m, edits, (!group).then(|| trailing_text_from(rel, last_tool)).flatten()).hash(&mut h);
     }
     h.finish()
 }
@@ -205,7 +212,7 @@ fn has_trailing_text(m: &Message, trailing_from: Option<usize>) -> bool {
     })
 }
 
-fn message_hash(m: &Message, edits: bool, script_diffs: bool, trailing_from: Option<usize>) -> u64 {
+fn message_hash(m: &Message, edits: bool, trailing_from: Option<usize>) -> u64 {
     let mut h = DefaultHasher::new();
     if let Message::Notice(n) = m {
         (3u8, &n.id, format!("{:?}", n.kind)).hash(&mut h);

@@ -26,7 +26,7 @@
 //! check. The Updater plugin
 //! (`plugins/updater`) draws it, as Desktop's updater plugin does: the titlebar's Update pill while
 //! an update is ready, Settings > Updates, the toasts of a check the user asked for, and What's
-//! new. It reaches the service through the `Updater` Luau service, whose state, checks and
+//! new. It reaches the service through the `Updater` plugin service, whose state, checks and
 //! installs this crate answers ([`state_data`], [`check_async`], [`install_async`]).
 
 #[cfg(target_arch = "wasm32")]
@@ -486,7 +486,8 @@ pub fn poll(s: &mut dyn UpdaterHost, tx: &mut Tx) -> bool {
         }
         (false, _) => {}
     }
-    tx.instant();
+    // Worker progress can share a frame with a dock or toast transition.
+    tx.animated();
     true
 }
 

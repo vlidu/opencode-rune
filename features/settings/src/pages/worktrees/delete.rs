@@ -19,7 +19,10 @@ pub const INSPECT_TIMEOUT_MS: i64 = 15_000;
 pub struct Target {
     pub key: String,
     pub directory: String,
+    /// Project ID used for `remove_worktree_force` and `list_worktrees`.
     pub project: String,
+    /// Project checkout directory path used to check whether the main checkout still exists (`opencode#67891`).
+    pub project_worktree: String,
 }
 
 /// What the confirmation asked for (`WorkspaceDeleteScope`).
@@ -36,6 +39,8 @@ pub struct Inspection {
     pub active: bool,
     pub linked: bool,
     pub dirty: bool,
+    /// Git couldn't check for changes because the project's checkout is gone (`paths.ts:72`, `opencode#67891`).
+    pub unchecked: bool,
 }
 
 /// The single-worktree confirmation's check (`WorkspaceConfirmPreflight`).
@@ -105,7 +110,7 @@ pub enum Event {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     /// Starts the check's timeout and reads git status and sessions.
-    InspectRun { attempt: u64, directory: String, active: Option<String> },
+    InspectRun { attempt: u64, directory: String, project_worktree: String, active: Option<String> },
     InspectStop { attempt: u64 },
     /// Starts the attempt's timeout, then checks (unless forced) and removes the worktree.
     DeleteRun { attempt: u64, target: Target, force: bool, active: Option<String> },
@@ -176,7 +181,7 @@ pub fn step(state: Machine, event: Event) -> (Machine, Vec<Effect>) {
                 }
                 let check = attempt + 1;
                 let target = targets[0].clone();
-                let effect = Effect::InspectRun { attempt: check, directory: target.directory.clone(), active: active.clone() };
+                let effect = Effect::InspectRun { attempt: check, directory: target.directory.clone(), project_worktree: target.project_worktree.clone(), active: active.clone() };
                 (Machine { phase: Phase::ConfirmingOne { attempt, active, target, preflight: Preflight::Checking { attempt: check } }, issued: check, removed }, vec![effect])
             }
             _ => (Machine { phase: Phase::Idle, issued, removed }, Vec::new()),
@@ -245,7 +250,7 @@ fn confirming_one(
         }
         (Preflight::Failed, Event::InspectRetried { attempt: a }) if a == attempt => {
             let check = issued + 1;
-            let effect = Effect::InspectRun { attempt: check, directory: target.directory.clone(), active: active.clone() };
+            let effect = Effect::InspectRun { attempt: check, directory: target.directory.clone(), project_worktree: target.project_worktree.clone(), active: active.clone() };
             let (m, _) = keep(check, removed, Preflight::Checking { attempt: check });
             (m, vec![effect])
         }

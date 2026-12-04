@@ -30,7 +30,7 @@ pub struct UiEvent {
     pub path: Option<String>,
     /// A `change` event of `ui.segmented`: the picked item's id.
     pub value: Option<String>,
-    /// A `visible-rows` event: the first visible row, from 1.
+    /// A `visible-rows` event: the first visible row (0-based).
     pub first: Option<i64>,
     /// A `visible-rows` event: the last visible row.
     pub last: Option<i64>,
@@ -80,8 +80,20 @@ pub struct UiEvent {
     pub size: Option<f64>,
     /// True when a drag gesture ended via cancellation (Escape or focus loss).
     pub cancelled: Option<bool>,
+    /// Link target for an `onLink` event from `ui.rich`.
+    pub href: Option<String>,
+    /// Drag gesture phase (`down`, `move`, or `up`) for `onDrag`.
+    pub phase: Option<DragPhase>,
+    /// Maximum horizontal scroll offset in logical points for `onScroll`.
+    pub max_x: Option<f64>,
+    /// Maximum vertical scroll offset in logical points for `onScroll`.
+    pub max_y: Option<f64>,
+    /// Normalized horizontal drag fraction in `[0, 1]` for `onDrag`.
+    pub fx: Option<f64>,
+    /// Normalized vertical fraction in `[0, 1]` for `onScroll` and `onDrag`.
+    pub fy: Option<f64>,
 }
-impl_record!(UiEvent, ["kind", "key", "entered", "text", "checked", "path", "value", "first", "last", "shift", "alt", "mod", "x", "y", "nx", "ny", "width", "height", "button", "buttons", "inside", "ctrl", "meta", "dx", "dy", "precise", "keyName", "data", "group", "placement", "size", "cancelled"], [], []);
+impl_record!(UiEvent, ["kind", "key", "entered", "text", "checked", "path", "value", "first", "last", "shift", "alt", "mod", "x", "y", "nx", "ny", "width", "height", "button", "buttons", "inside", "ctrl", "meta", "dx", "dy", "precise", "keyName", "data", "group", "placement", "size", "cancelled", "href", "phase", "maxX", "maxY", "fx", "fy"], [], []);
 
 /// Offsets from the parent's edges for an out-of-flow node. Give one or two per axis.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -157,7 +169,7 @@ pub struct LocaleInfo {
 }
 impl_record!(LocaleInfo, ["id", "tag", "name", "direction"], [], []);
 
-/// How `I18n:Number` writes a number.
+/// How `I18n.Number` writes a number.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -208,11 +220,11 @@ pub struct Session {
     pub title: String,
     /// The parent session of a subagent's session.
     pub parent_id: Option<String>,
-    /// The project it belongs to. Nil for a folder outside any project.
+    /// The project it belongs to. `null | undefined` for a folder outside any project.
     pub project_id: Option<String>,
     /// The agent it runs with, such as `build`.
     pub agent: Option<String>,
-    /// The model variant it runs with, such as `high`. Nil for the model's default.
+    /// The model variant it runs with, such as `high`. `null | undefined` for the model's default.
     pub variant: Option<String>,
     /// A turn is running.
     pub busy: bool,
@@ -230,7 +242,7 @@ pub struct Session {
     pub usage_model_id: Option<String>,
     /// The id of the message `usage` came from: the last step with tokens after the last finished compaction and before a staged revert.
     pub usage_message_id: Option<String>,
-    /// The oldest message Desktop's timeline would hold: its first read on opening the session, a page of 20 per approach of the top since, and every message after. `usage` and the Context tab's counts come from these messages, as Desktop's do. Empty while that is not known yet; nil before this window opened the session (every message counts).
+    /// The oldest message Desktop's timeline would hold: its first read on opening the session, a page of 20 per approach of the top since, and every message after. `usage` and the Context tab's counts come from these messages, as Desktop's do. Empty while that is not known yet; `null | undefined` before this window opened the session (every message counts).
     pub window_start: Option<String>,
     /// When the message `usage` came from was created, in milliseconds since the Unix epoch.
     pub usage_created: Option<f64>,
@@ -242,7 +254,7 @@ pub struct Session {
     pub created: Option<f64>,
     /// When it last changed, in milliseconds since the Unix epoch.
     pub updated: Option<f64>,
-    /// How many messages the app holds for it. Nil before it has read them.
+    /// How many messages the app holds for it. `null | undefined` before it has read them.
     pub messages: Option<i64>,
     /// The HTTP status code of the session's last assistant message failure, when it failed with one (such as 402 or 429).
     pub last_error_status: Option<i64>,
@@ -256,9 +268,9 @@ impl_record!(Session, ["id", "serverId", "directory", "title", "parentId", "proj
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct ModelInfo {
-    /// The provider's name. Nil when the catalog does not list the provider.
+    /// The provider's name. `null | undefined` when the catalog does not list the provider.
     pub provider_name: Option<String>,
-    /// The model's name. Nil when the catalog does not list it.
+    /// The model's name. `null | undefined` when the catalog does not list it.
     pub model_name: Option<String>,
     /// Its context window in tokens.
     pub context_limit: Option<i64>,
@@ -269,7 +281,7 @@ pub struct ModelInfo {
 }
 impl_record!(ModelInfo, ["providerName", "modelName", "contextLimit", "outputLimit", "paid"], [], []);
 
-/// An entry in the host's model catalog (`Models:List`).
+/// An entry in the host's model catalog (`Models.List`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -291,7 +303,7 @@ pub struct ModelEntry {
 }
 impl_record!(ModelEntry, ["providerId", "modelId", "name", "providerName", "integration", "free", "paid"], [], []);
 
-/// A short inline annotation a plugin attaches to a model row in the model picker (`Models:SetBadges`).
+/// A short inline annotation a plugin attaches to a model row in the model picker (`Models.SetBadges`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -323,7 +335,7 @@ pub struct GoUsageWindow {
 }
 impl_record!(GoUsageWindow, ["percent", "limited", "resetsAt"], [], []);
 
-/// OpenCode Go allowance windows published to the model picker header (`Models:SetGoUsage`).
+/// OpenCode Go allowance windows published to the model picker header (`Models.SetGoUsage`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -348,7 +360,7 @@ pub struct ComposerModel {
     pub model_id: String,
     /// Its display name.
     pub name: String,
-    /// The selected model variant, such as `high`, or nil for the model's default.
+    /// The selected model variant, such as `high`, or `null | undefined` for the model's default.
     pub variant: Option<String>,
 }
 impl_record!(ComposerModel, ["providerId", "modelId", "name", "variant"], [], []);
@@ -527,7 +539,7 @@ pub struct HttpRequest {
     pub basic_auth: Option<BasicAuth>,
     /// Seconds before it gives up. Defaults to 30.
     pub timeout: Option<f64>,
-    /// How to decode the response body: `"text"` (default) or `"bytes"` (returns `bytes` buffer, up to 64 MiB).
+    /// How to decode the response body: `"text"` (default) or `"bytes"` (returns `bytes` `Uint8Array`, up to 64 MiB).
     pub response_type: Option<HttpResponseType>,
 }
 impl_record!(HttpRequest, ["url", "method", "headers", "body", "json", "basicAuth", "timeout", "responseType"], [], ["bytes"]);
@@ -661,7 +673,7 @@ impl_record!(ToastSpec, ["title", "description", "variant", "icon", "duration", 
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct PopoverOpenSpec {
-    /// The popover's id, from `ctx:AddPopover`.
+    /// The popover's id, from `ctx.AddPopover`.
     pub id: String,
     /// The `key` of the element it opens beside.
     pub anchor_key: String,
@@ -738,7 +750,7 @@ pub struct MenuOpenSpec {
 }
 impl_record!(MenuOpenSpec, ["anchorKey", "x", "y", "items", "label", "side", "align", "minWidth", "width"], [], []);
 
-/// A new session's draft, opened with `Layout:OpenDraft`.
+/// A new session's draft, opened with `Layout.OpenDraft`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -855,7 +867,7 @@ impl_record!(ReadResult, ["text", "error"], [], []);
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct OpenInApp {
-    /// Its id, for `Workspace:OpenIn`.
+    /// Its id, for `Workspace.OpenIn`.
     pub id: String,
     /// Its display name.
     pub name: String,

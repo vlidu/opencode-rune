@@ -1,13 +1,14 @@
 //! Live session transcript state, page merging, gap barrier, and `/api/event` application.
 
 use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use serde_json::Value;
 
 use super::{
     Assistant, CompactionStatus, Message, Part, Retry, StepError, Tokens, ToolStatus, compaction,
-    keep_tool_error, keep_tool_output, model_of, notice, parse_attachments, replace_tool_metadata,
-    s, set_user_created, strings, tool_title,
+    keep_tool_error, keep_tool_output, keep_tool_ran, model_of, notice, parse_attachments,
+    replace_tool_metadata, s, set_user_created, strings, tool, tool_title,
 };
 
 /// In a dropped stream's gapped steps (`Transcript::apply_caught`): a step not known yet when it
@@ -104,11 +105,27 @@ impl Transcript {
     }
 
     pub fn merge(&mut self, fresh: Vec<Message>) {
+        self.merge_from(fresh);
+    }
+
+    /// Merge a page and return the first message it may have changed. Readers can retain
+    /// the prefix, including when a newest-page refresh replaces only recent messages.
+    /// `usize::MAX` means every fetched copy was already superseded or the page was empty.
+    pub fn merge_from(&mut self, fresh: Vec<Message>) -> usize {
+        // A reload can replace a part whose stream this client was following with the server's
+        // empty read (`packages/client/src/solid/data.ts:2210-2211`, `opencode#68097`).
+        let reloaded: HashSet<String> = fresh
+            .iter()
+            .filter_map(|m| matches!(m, Message::Assistant(_)).then(|| m.id().to_owned()))
+            .collect();
+        clear_streaming_messages(&reloaded);
+        let mut changed = usize::MAX;
         let mut prev: Option<String> = None;
         for mut m in fresh {
             let id = m.id().to_owned();
             let after = prev.replace(id).and_then(|p| self.messages.iter().position(|o| o.id() == p));
-            if let Some(slot) = self.messages.iter_mut().find(|o| o.id() == m.id()) {
+            if let Some(index) = self.messages.iter().position(|o| o.id() == m.id()) {
+                let slot = &mut self.messages[index];
                 // Keep live-streamed text when the fetched copy is behind.
                 if let (Message::Assistant(old), Message::Assistant(new)) = (&*slot, &mut m)
                     && new.completed.is_none()
@@ -139,12 +156,15 @@ impl Transcript {
                     continue;
                 }
                 *slot = m;
+                changed = changed.min(index);
             } else {
                 // After the page's previous message, so a steered prompt stays where the server put it.
                 let at = after.map_or_else(|| self.messages.partition_point(|o| o.id() < m.id()), |a| a + 1);
                 self.messages.insert(at, m);
+                changed = changed.min(at);
             }
         }
+        changed
     }
 
     /// How many messages show under a staged revert at `boundary`: those before it (ids sort by time).
@@ -169,7 +189,69 @@ impl Transcript {
                     self.messages.push(Message::User { id, text });
                 }
             }
+            "session.shell.started" => {
+                // `packages/client/src/solid/data.ts:1116-1128`: append composer shell command message.
+                let shell = &d["shell"];
+                let shell_id = s(&shell["id"]);
+                let id = d["eventID"]
+                    .as_str()
+                    .map(|e| format!("msg_{}", e.strip_prefix("evt_").unwrap_or(e)))
+                    .unwrap_or_else(|| {
+                        if shell_id.is_empty() { format!("msg_shell_{now}") } else { format!("msg_shell_{shell_id}") }
+                    });
+                if self.messages.iter().any(|m| m.id() == id) {
+                    return false;
+                }
+                let command = s(&shell["command"]);
+                let status = shell["status"].as_str().unwrap_or("running");
+                let msg = serde_json::json!({
+                    "shellID": shell["id"],
+                    "command": command,
+                    "status": status,
+                    "exit": shell["exit"],
+                    "time": { "created": now },
+                });
+                let failed = status == "timeout" || (status == "exited" && shell["exit"].as_i64().is_some_and(|e| e != 0));
+                self.messages.push(Message::Note {
+                    text: format!("$ {command}"),
+                    failed,
+                    step: Box::new(tool::shell_step(&id, &msg)),
+                    id,
+                });
+            }
+            "session.shell.ended" => {
+                // `packages/client/src/solid/data.ts:1129-1139`: update matching composer shell message.
+                let shell = &d["shell"];
+                let Some(shell_id) = shell["id"].as_str().filter(|id| !id.is_empty()) else { return false };
+                let Some((failed, step)) = self.messages.iter_mut().rev().find_map(|m| match m {
+                    Message::Note { failed, step, .. }
+                        if step.parts.iter().any(|p| matches!(p, Part::Tool { metadata, .. } if metadata["shellID"].as_str() == Some(shell_id))) =>
+                    {
+                        Some((failed, step))
+                    }
+                    _ => None,
+                }) else {
+                    return false;
+                };
+                let status = shell["status"].as_str().unwrap_or("exited");
+                *failed = status == "timeout" || (status == "exited" && shell["exit"].as_i64().is_some_and(|e| e != 0));
+                step.completed = Some(now);
+                if let Some(Part::Tool { status: tool_status, metadata, .. }) = step.parts.first_mut() {
+                    *tool_status = if status == "running" { ToolStatus::Running } else { ToolStatus::Completed };
+                    metadata["status"] = status.into();
+                    metadata["exit"] = shell["exit"].clone();
+                    metadata["truncated"] = d["output"]["truncated"].clone();
+                    if let Some(out) = d["output"]["output"].as_str() {
+                        metadata["output"] = out.into();
+                    }
+                    if status == "timeout" {
+                        metadata["timeout"] = true.into();
+                    }
+                }
+            }
             "session.step.started" => {
+                // `packages/client/src/solid/data.ts:1152-1172`: use `started` and clear `completed` on retry.
+                let started = d["started"].as_i64().unwrap_or(now);
                 let (model, agent) = (model_of(&d["model"]), d["agent"].as_str().filter(|a| !a.is_empty()).map(str::to_owned));
                 match self.assistant(&mid) {
                     // A retried step starts again under its own id.
@@ -177,12 +259,28 @@ impl Transcript {
                         a.retry = None;
                         a.error = None;
                         a.failure = None;
+                        a.created = started;
                         a.first_token = None;
                         a.streamed = None;
+                        a.completed = None;
                         a.model = model.or(a.model.take());
                         a.agent = agent.or(a.agent.take());
                     }
-                    None => self.messages.push(Message::Assistant(Assistant { id: mid, created: now, model, agent, ..Default::default() })),
+                    None => {
+                        // Settle any orphan open assistant step and clear retry on the latest assistant
+                        // (`packages/client/src/solid/data.ts:1163-1167`, `opencode#68113`).
+                        if let Some(Message::Assistant(prev)) =
+                            self.messages.iter_mut().rev().find(|m| matches!(m, Message::Assistant(a) if a.completed.is_none()))
+                        {
+                            prev.completed = Some(now);
+                        }
+                        if let Some(Message::Assistant(latest)) =
+                            self.messages.iter_mut().rev().find(|m| matches!(m, Message::Assistant(_)))
+                        {
+                            latest.retry = None;
+                        }
+                        self.messages.push(Message::Assistant(Assistant { id: mid, created: started, model, agent, ..Default::default() }));
+                    }
                 }
             }
             "session.step.first-token" => {
@@ -217,6 +315,8 @@ impl Transcript {
                 let at = slot(&a.parts, is_text, ordinal);
                 let idx = at.unwrap_or(a.parts.len());
                 place(&mut a.parts, at, part);
+                let ord = stream_ordinal(&a.parts, is_text, ordinal);
+                mark_streaming(&mid, is_text, ord);
                 if is_text && let Some(phase) = super::TextPhase::parse(&d["native"]["phase"]) {
                     a.set_text_phase(idx, phase);
                 }
@@ -225,11 +325,27 @@ impl Transcript {
                 let Some(a) = self.assistant(&mid) else { return false };
                 let delta = d["delta"].as_str().unwrap_or("");
                 let want_text = ty == "session.text.delta";
+                let ord = stream_ordinal(&a.parts, want_text, ordinal);
                 let at = slot(&a.parts, want_text, ordinal).or_else(|| slot(&a.parts, want_text, None));
                 match at.map(|k| &mut a.parts[k]) {
-                    Some(Part::Text { text }) => text.push_str(delta),
-                    Some(Part::Reasoning { text, .. }) => text.push_str(delta),
+                    Some(Part::Text { text }) => {
+                        // A part read mid-stream came back empty and missed earlier deltas; wait
+                        // for `session.text.ended`'s full text (`data.ts:1239`, `opencode#68097`).
+                        if !is_streaming(&mid, want_text, ord) && text.is_empty() {
+                            return false;
+                        }
+                        text.push_str(delta);
+                    }
+                    Some(Part::Reasoning { text, .. }) => {
+                        if !is_streaming(&mid, want_text, ord) && text.is_empty() {
+                            return false;
+                        }
+                        text.push_str(delta);
+                    }
                     _ => {
+                        if !is_streaming(&mid, want_text, ord) {
+                            return false;
+                        }
                         let part = if want_text {
                             Part::Text { text: delta.to_owned() }
                         } else {
@@ -243,6 +359,8 @@ impl Transcript {
                 let Some(a) = self.assistant(&mid) else { return false };
                 let full = d["text"].as_str().map(str::to_owned);
                 let want_text = ty == "session.text.ended";
+                let ord = stream_ordinal(&a.parts, want_text, ordinal);
+                unmark_streaming(&mid, want_text, ord);
                 let idx = slot(&a.parts, want_text, ordinal).or_else(|| slot(&a.parts, want_text, None));
                 match idx.map(|k| (k, &mut a.parts[k])) {
                     Some((k, Part::Text { text })) => {
@@ -259,7 +377,19 @@ impl Transcript {
                         }
                         *completed = Some(now);
                     }
-                    _ => return false,
+                    _ => {
+                        let Some(f) = full else { return false };
+                        let idx = a.parts.len();
+                        let part = if want_text {
+                            Part::Text { text: f }
+                        } else {
+                            Part::Reasoning { text: f, started: now, completed: Some(now) }
+                        };
+                        a.parts.push(part);
+                        if want_text && let Some(phase) = super::TextPhase::parse(&d["native"]["phase"]) {
+                            a.set_text_phase(idx, phase);
+                        }
+                    }
                 }
             }
             "session.tool.input.started" | "session.tool.called" => {
@@ -267,21 +397,27 @@ impl Transcript {
                 let id = s(&d["id"]);
                 let input = d["input"].clone();
                 let found = a.parts.iter_mut().find_map(|p| match p {
-                    Part::Tool { id: tid, name, status, title, input: inp, .. } if *tid == id => {
-                        Some((name, status, title, inp))
+                    Part::Tool { id: tid, name, status, title, input: inp, metadata, .. } if *tid == id => {
+                        Some((name, status, title, inp, metadata))
                     }
                     _ => None,
                 });
                 match found {
-                    Some((name, status, title, inp)) => {
+                    Some((name, status, title, inp, metadata)) => {
                         if ty == "session.tool.called" {
                             *status = ToolStatus::Running;
                             *title = tool_title(name, &input);
                             *inp = input;
+                            // `packages/client/src/solid/data.ts:1254-1261`: record when the tool began running.
+                            keep_tool_ran(metadata, &serde_json::json!({ "ran": now }));
                         }
                     }
                     None => {
                         let name = s(&d["name"]);
+                        let mut metadata = Value::Null;
+                        if ty == "session.tool.called" {
+                            keep_tool_ran(&mut metadata, &serde_json::json!({ "ran": now }));
+                        }
                         a.parts.push(Part::Tool {
                             id,
                             title: tool_title(&name, &input),
@@ -289,7 +425,7 @@ impl Transcript {
                             status: if ty == "session.tool.called" { ToolStatus::Running } else { ToolStatus::Pending },
                             input,
                             files: Vec::new(),
-                            metadata: Value::Null,
+                            metadata,
                         });
                     }
                 }
@@ -383,4 +519,50 @@ fn place(parts: &mut Vec<Part>, at: Option<usize>, part: Part) {
         Some(i) => parts[i] = part,
         None => parts.push(part),
     }
+}
+
+/// Text and reasoning parts whose `session.{text,reasoning}.started` this client saw
+/// (`packages/client/src/solid/data.ts:616-624`, `opencode#68097`).
+fn streaming_parts() -> &'static Mutex<HashSet<(String, bool, usize)>> {
+    static PARTS: OnceLock<Mutex<HashSet<(String, bool, usize)>>> = OnceLock::new();
+    PARTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn stream_ordinal(parts: &[Part], is_text: bool, ordinal: Option<usize>) -> usize {
+    ordinal.unwrap_or_else(|| {
+        let kind = |p: &Part| if is_text { matches!(p, Part::Text { .. }) } else { matches!(p, Part::Reasoning { .. }) };
+        parts.iter().filter(|p| kind(p)).count().saturating_sub(1)
+    })
+}
+
+fn mark_streaming(mid: &str, is_text: bool, ordinal: usize) {
+    let mut set = streaming_parts().lock().unwrap_or_else(PoisonError::into_inner);
+    if set.len() >= 4096 {
+        set.clear();
+    }
+    set.insert((mid.to_owned(), is_text, ordinal));
+}
+
+fn is_streaming(mid: &str, is_text: bool, ordinal: usize) -> bool {
+    streaming_parts()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&(mid.to_owned(), is_text, ordinal))
+}
+
+fn unmark_streaming(mid: &str, is_text: bool, ordinal: usize) {
+    streaming_parts()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&(mid.to_owned(), is_text, ordinal));
+}
+
+fn clear_streaming_messages(ids: &HashSet<String>) {
+    if ids.is_empty() {
+        return;
+    }
+    streaming_parts()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|(mid, _, _)| !ids.contains(mid));
 }

@@ -6,8 +6,9 @@ use super::*;
 use crate::layout_state::{PeekEvent, SidebarPeekState};
 use opencode_i18n::t;
 
+pub(crate) mod archived;
 mod auto_sections;
-mod customized;
+pub(crate) mod customized;
 mod menu;
 pub(crate) mod grouping;
 pub(crate) mod pinned_area;
@@ -156,7 +157,7 @@ pub(crate) fn sidebar(s: &App, p: &Pal) -> El {
         _ => (1.0 - FADE_FLOOR, SIDEBAR_SPRING.into()),
     };
     let row_h = chrome().row_h;
-    let body = contents_region(s, p, chrome().top() - row_h, surface, peek_shown);
+    let body = contents_region(s, p, chrome().top() - row_h, peek_shown);
     let dim = el()
         .key("sidebar-dim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -208,25 +209,34 @@ fn surface_width(s: &App) -> f32 {
     *s.sidebar_w + if s.peek_state().shown() { GAP_ROOM } else { 0.0 }
 }
 
-/// Isolates the sidebar's contents in their own region so toggling `sidebar_open` or changing
-/// hover-peek state reuses the built session list, actions, and controls without rebuilding them.
-fn contents_region(s: &App, p: &Pal, top: f32, surface: f32, peek_shown: bool) -> El {
-    let inputs = (
+/// Untracked inputs shared by every sidebar cache boundary. Nested regions propagate
+/// Tracked/Cx reads, not input hashes: the outer region must see gutter changes too.
+pub(super) fn region_inputs(s: &App, p: &Pal) -> impl std::hash::Hash {
+    (
         (p.theme, p.generation, p.dark),
         format!("{:?}", chrome()),
         opencode_i18n::locale().id(),
         crate::plugin_host::surfaces_version(s),
         crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:sidebar.header:", "slot:sidebar.section:", "titlebar:"]),
         crate::keymap::overrides::version(),
-        surface.to_bits(),
-        peek_shown,
-    );
-    rune::region_with("sidebar-contents", inputs, || contents(s, p, top, peek_shown))
+        // Native gutters are measured after layout, outside Tracked state. A list must
+        // rebuild once when its scrollbar appears/disappears, even if its rows are unchanged.
+        ["tab-groups-scroll", "customize-scroll", "recent-scroll", "consolidated-scroll",
+            crate::tabs::sections::SCROLL_KEY, archived::SCROLL_KEY, "inbox-scroll", "inbox-working-rows"]
+            .map(|key| opencode_ui::scroller::gutter(key) > 0.0),
+    )
+}
+
+/// Isolates the sidebar's contents in their own region so toggling `sidebar_open` or changing
+/// hover-peek state reuses the built session list, actions, and controls without rebuilding them.
+fn contents_region(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
+    let inputs = (region_inputs(s, p), peek_shown);
+    rune::region_with("sidebar-contents", &inputs, || contents(s, p, top, peek_shown, &inputs))
 }
 
 /// What the sidebar holds, `w` wide from `top` down: the header line where the traffic lights
 /// share it, Home, Search sessions and New session, then the tabs (or the inbox).
-fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
+fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool, inputs: impl std::hash::Hash) -> El {
     let chrome = chrome();
     let home = s.route == Route::Home && !s.settings_open();
     let new = || action_row(p, "new", &ic::EDIT, t!("command.session.new"), crate::keymap::Bind::TabNew.keycaps(), false)
@@ -239,6 +249,7 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
     let header_standalone = !has_native_header && !header_slots.is_empty();
     let mut header_slots_iter = Some(header_slots);
     col()
+        .key("sidebar-contents")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -285,13 +296,23 @@ fn contents(s: &App, p: &Pal, top: f32, peek_shown: bool) -> El {
                 .center_y()
                 .children(header_slots_iter.take().unwrap_or_default())
         }))
-        .child(col().key("actions").w_full().gap(3.0).children(actions(s, p, home, new)))
+        .children((s.nav_surface() != crate::tabs::actions::NavSurface::NewNavSessions).then(|| {
+            col().key("actions").w_full().gap(3.0).children(actions(s, p, home, new))
+        }))
         .children({
             let sections = crate::plugin_host::sidebar_section_slots(s, p);
             (!sections.is_empty()).then(|| col().key("plugin-sidebar-sections").w_full().mt(10.0).gap(8.0).children(sections))
         })
-        .child(if crate::tabs::groups::on(s) { tab_groups::controls(s, p) } else { el().key("tabs-gap").w_full().h(16.0) })
-        .child(list(s, p))
+        .children((s.nav_surface() != crate::tabs::actions::NavSurface::NewNavSessions).then(|| {
+            if crate::tabs::groups::on(s) { tab_groups::controls(s, p) } else { el().key("tabs-gap").w_full().h(16.0) }
+        }))
+        // The history header reads sidebar_w to decide which buttons fit. Its resize must
+        // not rebuild the session list, whose rows only need the new layout constraints.
+        .child(rune::region_with("sidebar-list", inputs, || {
+            // A region owns its root key. Keep each surface's key below it so switches
+            // crossfade and different scrollers never share a node or scroll offset.
+            col().key("sidebar-list").w_full().grow(1.0).shrink().min_h(0.0).child(list(s, p))
+        }))
         .children(crate::plugin_host::sidebar_items(s, p))
 }
 
@@ -345,28 +366,27 @@ fn actions(s: &App, p: &Pal, home: bool, new: impl Fn() -> El) -> Vec<El> {
     out
 }
 
-/// The sidebar's list: the side tabs, or the inbox.
+/// The sidebar's list: shares `App::nav_surface` with `App::nav_order` so rendered order and
+/// keyboard navigation never drift apart.
 fn list(s: &App, p: &Pal) -> El {
-    match s.tab_layout() {
+    use crate::tabs::actions::NavSurface;
+    match s.nav_surface() {
         // A switch crossfades the whole list, and the active session's tab flies into its card
         // (`shell-active-{id}`), which landing the list's changes at once would keep from flying.
-        crate::layout_state::TabLayout::Inbox => super::inbox::inbox(s, p, (INSET_START, INSET_END)),
+        NavSurface::Inbox => super::inbox::inbox(s, p, (INSET_START, INSET_END)),
         // Experimental › Organize vertical sidebar: side tabs alone (`titlebar.tsx:814-826`).
-        crate::layout_state::TabLayout::Vertical => match s.settings.sidebar_organize.effective() {
-            crate::settings::Organize::Customize => customized::customized(s, p),
-            crate::settings::Organize::Recent => recent::recent(s, p),
-            crate::settings::Organize::Consolidated if s.settings.navigation() == crate::settings::Navigation::List => {
-                recent::recent_consolidated(s, p)
-            }
-            crate::settings::Organize::Consolidated if crate::tabs::sections::on(s) => sections::list(s, p, pinned_area::vertical(s, p, true)),
-            crate::settings::Organize::Consolidated => pinned_area::side_tabs(s, p),
-            crate::settings::Organize::List if crate::tabs::groups::on(s) => tab_groups::list(s, p),
-            crate::settings::Organize::List | crate::settings::Organize::Projects if crate::tabs::sections::on(s) => sections::list(s, p, None),
-            crate::settings::Organize::List | crate::settings::Organize::Projects => {
-                tab_strip(s, p, "tabs", TabOrientation::Vertical, None, None)
-            }
-        },
-        _ => tab_strip(s, p, "tabs", TabOrientation::Vertical, None, None),
+        NavSurface::Customize => customized::customized(s, p),
+        NavSurface::Recent => recent::recent(s, p),
+        NavSurface::ConsolidatedList => recent::recent_consolidated(s, p),
+        NavSurface::ConsolidatedSections => sections::list(s, p, pinned_area::vertical(s, p, true)),
+        NavSurface::ConsolidatedTabs => pinned_area::side_tabs(s, p),
+        NavSurface::TabGroups => tab_groups::list(s, p),
+        NavSurface::Sections => sections::list(s, p, None),
+        NavSurface::NewNavSessions => crate::shell::navigation::list::view(s, p),
+        NavSurface::NewNavTabs => crate::shell::navigation::tabs::vertical(s, p),
+        // Under the plain side tabs, a quiet Archived row opens the archived list in their place.
+        NavSurface::PlainTabs if archived::here(s) => archived::side_tabs(s, p),
+        NavSurface::Narrow | NavSurface::PlainTabs => tab_strip(s, p, "tabs", TabOrientation::Vertical, None, None),
     }
 }
 
@@ -467,7 +487,7 @@ pub(super) fn resize_handle(w: f32) -> El {
 /// the sidebar; resting on it never peeks.
 pub(super) fn toggle_button(s: &App, p: &Pal, open: bool) -> El {
     let current = s.current_tab();
-    let unread = !open && s.tabs.iter().any(|t| Some(t.uid()) != current && matches!(s.tab_status_of(t), Some(TabStatus::Unread | TabStatus::Failed)));
+    let unread = !open && s.tabs.iter().any(|t| s.tab_visible(t) && Some(t.uid()) != current && matches!(s.tab_status_of(t), Some(TabStatus::Unread | TabStatus::Failed)));
     let mut b = el()
         .key("sidebar-toggle")
         .role("button")

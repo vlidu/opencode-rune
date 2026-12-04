@@ -8,9 +8,8 @@ use std::rc::Rc;
 
 use base64::Engine as _;
 use rune::time::Instant;
-use rune_luau::{Completer, Data};
-
-use crate::plugin_host::services::map;
+use opencode_plugin_runtime::js::map;
+use rune_psychoscript::{Completer, Data};
 
 /// Upper bound for inline HTML or `data:text/html` payloads (4 MiB).
 pub const MAX_INLINE_HTML_BYTES: usize = 4 * 1024 * 1024;
@@ -711,6 +710,33 @@ pub enum PendingEmbedCdpKind {
 /// One inbound `Embeds.Message` payload queued for delivery: `(plugin_id, vm_id, embed_id, payload)`.
 pub type InboundEmbedMessage = (Rc<str>, Option<u64>, String, Data);
 
+/// Explicit timer-arming state for embed CDP/bridge poll deadlines so each deadline is scheduled once.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EmbedWake {
+    #[default]
+    Idle,
+    Armed(Instant),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EmbedWake {
+    pub fn step(&mut self, now: Instant, want: Option<Instant>) -> Option<std::time::Duration> {
+        match (*self, want) {
+            (_, None) => {
+                *self = Self::Idle;
+                None
+            }
+            (Self::Armed(prev), Some(at)) if prev > now && prev <= at => None,
+            (_, Some(at)) => {
+                let delay = at.saturating_duration_since(now).max(std::time::Duration::from_millis(25));
+                *self = Self::Armed(now + delay);
+                Some(delay)
+            }
+        }
+    }
+}
+
 /// Kernel slot holding every plugin-owned embed for one window (zero fields on `struct App`).
 #[derive(Default)]
 pub struct PluginEmbeds {
@@ -728,6 +754,8 @@ pub struct PluginEmbeds {
     /// Embed tab that most recently received a click in this window (for IME without clobbering
     /// `BrowserHost::focused_tab`).
     pub focused_embed_tab: Option<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub poll_wake: Cell<EmbedWake>,
 }
 
 impl PluginEmbeds {

@@ -5,7 +5,7 @@ use crate::TimelineHost;
 use crate::focus::FocusExt as _;
 use crate::fold::Fold;
 use crate::palette::Pal;
-use crate::style::{BUBBLE, INSTANT};
+use crate::style::INSTANT;
 pub use crate::style::{BUBBLE_MAX, markdown_style, markdown_tinted, markdown_with_highlights, readable};
 
 /// Where a prompt's bubble sits in its run (see `user_bubble`), and where it lays out.
@@ -133,7 +133,7 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
     let fill = if pending { p.layer1 } else { p.layer2 };
     let mut bubble = col()
         .key("bubble")
-        .max_w(BUBBLE_MAX)
+        .max_w(crate::style::bubble_max())
         .shrink()
         .px(12.0)
         .py(8.0)
@@ -157,8 +157,10 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
         bubble = bubble.children(crate::user_parts::accent_edge(c, fill, [10.0, top, end, 10.0]));
     }
     let ink = if pending { p.muted } else { p.text };
-    // Mentions read as badges; a badge copies as its text.
-    let (shown, badges, links, paths) = crate::user_parts::bubble_badges(s, p, id, body);
+    // Mentions read as badges (copying as their text); plain http(s) URLs become clickable links
+    // (`packages/session-ui/src/message/message-content.tsx` `CurrentHighlightedText`,
+    // `packages/session-ui/src/components/message-part.css:195-213`).
+    let (shown, badges, spans, links, paths) = crate::user_parts::bubble_badges(s, p, id, body, ink);
     let highlights = if !pending { s.find_text_highlights(p, &format!("u-{id}")) } else { Vec::new() };
     // File and folder badges, and (when the prompt contains RTL text) the paths, calls, flags
     // and file names typed around them, each keep their own left-to-right order in the line.
@@ -172,7 +174,10 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
     } else {
         Vec::new()
     };
-    let mut words = text(shown.clone()).key(format!("text-{id}")).font(BUBBLE).color(ink).wrap_anywhere().pills(badges).text_highlights(highlights);
+    let mut words = text(shown.clone()).key(format!("text-{id}")).font(crate::style::bubble_font(p.dark)).color(ink).wrap_anywhere().pills(badges).text_highlights(highlights);
+    if !spans.is_empty() {
+        words = words.spans(spans);
+    }
     for r in paths.into_iter().chain(units) {
         words = words.isolate(r, rune::Direction::Ltr);
     }
@@ -180,19 +185,30 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
         for link in links {
             words = words.link(link);
         }
+        let msg_session = (!session.is_empty()).then(|| session.to_owned());
+        let msg_id = id.to_owned();
         words = words
             .on_link(|s: &mut S, link: &str, tx: &mut Tx| {
-                // A chip, not an address: a middle click on it does nothing.
-                if tx.button() == rune::PointerButton::Middle {
-                    return;
-                }
                 if let Some(sid) = crate::user_parts::session_of_link(link) {
-                    s.open_session(sid, tx);
+                    // A chip, not an address: a middle click on it does nothing.
+                    if tx.button() != rune::PointerButton::Middle {
+                        s.open_session(sid, tx);
+                    }
+                } else {
+                    tx.instant();
+                    s.open_link(link, tx);
                 }
             })
-            .on_link_secondary(|s: &mut S, link: &str, press, tx: &mut Tx| {
+            .on_link_secondary(move |s: &mut S, link: &str, press, tx: &mut Tx| {
                 if let Some(sid) = crate::user_parts::session_of_link(link) {
                     s.session_chip_menu(sid, press, tx);
+                } else if !s.reply_link_menu(link, press, tx) {
+                    let at = crate::images::menu::MenuAt {
+                        session: msg_session.clone().or_else(|| s.active_session_id().map(str::to_owned)),
+                        message: Some(msg_id.clone()),
+                        image: None,
+                    };
+                    s.context_menu(at, press, tx);
                 }
             });
     }
@@ -230,68 +246,39 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
         face = face.child(if open || crate::style::hover_none() { corner.opacity(1.0).opacity_motion(INSTANT) } else { corner.group_opacity(0.0, 1.0) });
     }
     // A right-click anywhere on the bubble opens the chevron's menu, at the pointer.
-    let mut face = crate::images::menu::on_message::<S>(face, session, id);
+    let face = crate::images::menu::on_message::<S>(face, session, id);
     let status = s.user_status(p, id);
-    // The meta line, right under the bubble: the model, then Pending on a steer, which stays
-    // in view while the model shows only under the pointer (`message-part.css:271-458`).
-    // The absolute anchor keeps its place even when the first model arrives a commit
-    // after delivery. An empty anchor carries only the offset, no label or layout space.
-    // A pending label is drawn either way; Smooth timeline also keeps an empty anchor in place
-    // for the model that arrives a commit after delivery.
-    if status.is_none() && !below && (s.smooth_timeline() || !meta.is_empty() || pending) {
-        let mut line = row().key("meta").pin(None, None, Some(0.0), Some(-28.0)).h(20.0).gap(4.0).center_y().a11y_hidden();
-        for (k, (label, variant)) in meta.iter().enumerate() {
-            if k > 0 && !variant {
-                line = line.child(text("\u{00b7}").key(format!("sep{k}")).font(PROMPT_META).color(p.faint));
-            }
-            line = line.child(text(label.clone()).key(format!("item{k}")).font(PROMPT_META).color(p.faint));
-        }
-        // Offset the model, not the line's layout. It can return to the trailing edge
-        // without landing on the outgoing Pending glyphs under a stationary pointer.
-        if pending {
-            let width = |t: &str| rune::text::measure(t, &[], PROMPT_META, None).0;
-            let room = width(opencode_i18n::t!("ui.message.pending")) + width("·") + 8.0;
-            let sign = if opencode_i18n::direction() == opencode_i18n::Direction::Rtl { 1.0 } else { -1.0 };
-            line = line.offset(sign * room, 0.0);
-            if !meta.is_empty() {
-                line = line.child(text("·").key("pending-sep").font(PROMPT_META).color(p.faint).pin(None, None, Some(-4.0 - width("·")), None));
-            }
-        }
-        use rune::AnimExt as _;
-        line = line.offset_motion(if s.smooth_timeline() { rune::tok::motion::SNAP.delay(rune::Transition::opacity().springs.exit.duration) } else { INSTANT });
-        // Only the hover line moves sideways; the status stays at the bubble's trailing edge.
-        face = face.child(if open { line.opacity(1.0).opacity_motion(INSTANT) } else { line.group_opacity(0.0, 1.0) });
-    }
+    // User prompts don't show the assistant model name (and don't reserve 28 pt of dead space
+    // underneath them); only an undelivered pending steer reserves room for "Pending".
+    let _ = meta;
     let c = col()
         .w_full()
         .pt(over)
         .child(row().w_full().justify_end().child(row().w_frac(0.82).justify_end().child(face)));
+    let _ = (below, steer);
     match status {
         Some(status) => c.child(row().key("actions").w_full().h(20.0).mt(8.0).justify_end().child(status)),
-        // The meta line's room (`user-message-copy-wrapper`: 8 above, 20 tall), folded away in
-        // a run's earlier prompts.
-        None => {
-            let mut room = el().key("meta-room").w_full().h(if below { 0.0 } else { 28.0 });
-            if s.smooth_timeline() { room = room.child_exit(rune::Transition::opacity()); }
-            if pending && !below {
-                let lbl = pending_label(p).key("pending").pin(None, Some(9.0), Some(0.0), None).a11y_hidden();
-                let lbl = if s.smooth_timeline() {
-                    // One Pending per run of joined steers (`span`): it glides down as a steer
-                    // joins, and two runs never share a key.
-                    lbl.matched(steer.unwrap_or(id).to_owned()).transition(rune::Transition::opacity())
-                } else {
-                    lbl.transition(rune::Transition::none())
-                };
-                room = room.child(lbl);
-            }
-            c.child(room)
-        }
+        None => c,
     }
 }
 
-/// A steer's Pending, under its bubble's trailing edge.
-fn pending_label(p: &Pal) -> El {
-    text(opencode_i18n::t!("ui.message.pending")).font(PROMPT_META).color(p.faint)
+/// Dedicated right-aligned "Pending" row rendered once below all undelivered steers
+/// (`RowContent::PendingFooter`). Gated by `Fades::pending_gate` via `Tx::launch_gated` so it
+/// stays invisible while any steer bubble is flying through its band and fades in smoothly the
+/// moment the bubble lands — matching `Working`'s calm, zero-collision discipline.
+pub fn pending_footer_row<S: TimelineHost>(s: &S, p: &Pal) -> El {
+    let label = text(opencode_i18n::t!("ui.message.pending")).key("pending").font(PROMPT_META).color(p.faint);
+    let label = if s.reduced_motion() {
+        label
+    } else {
+        label
+            .live_opacity(s.working_state().fades.binding_pending())
+            .transition(
+                rune::Transition::asymmetric(rune::Transition::none(), rune::Transition::opacity())
+                    .springs(rune::SpringPair::new(rune::Spring::NONE, rune::Spring::new(0.05, 0.0))),
+            )
+    };
+    row().key("pending-footer").w_full().pt(6.0).h(24.0).justify_end().child(label)
 }
 
 /// Whether `s` contains any right-to-left script character or bidi override/isolate mark
@@ -348,10 +335,10 @@ pub fn turn_footer_text(t: &Transcript, message: usize, part: usize) -> bool {
 /// as Desktop shows a footer while its text part is hovered: a finished turn's own
 /// ([`settled_hover`]), or the running turn's ([`REPLY_HOVER`], `footer`: [`footer_text`]).
 pub fn reply_hover(t: &Transcript, mi: usize, part: usize, live: bool, footer: bool) -> Option<String> {
-    if !live && turn_footer_text(t, mi, part) {
+    if (!live && turn_footer_text(t, mi, part)) || footer {
         return Some(settled_hover(t.messages[mi].id()));
     }
-    footer.then(|| REPLY_HOVER.to_owned())
+    None
 }
 
 /// The hover group of a finished turn whose reply is message `id`.
@@ -379,7 +366,44 @@ pub fn latest_copy_message<S: TimelineHost>(s: &S, t: &Transcript) -> Option<usi
 /// than default, with no separator), then how long the turn took, from its prompt to its last
 /// finished step (`SessionTurn.duration`), as "1s" or "1m 5s", then its tokens per second
 /// once every step has streamed (`SessionTurn.tokensPerSecond`), as "42.0 tok/s".
-pub(super) fn reply_meta<S: TimelineHost>(s: &S, t: &Transcript, message: usize) -> Vec<(String, bool)> {
+/// Relative age without falling back to a date (`relativeAge`, `relative-time.ts:29-45`, `opencode#67995`).
+fn relative_age(at_ms: i64, now_ms: i64) -> String {
+    use opencode_i18n::date::{Unit, relative};
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    const WEEK: i64 = 7 * DAY;
+    const MONTH: i64 = 30 * DAY;
+    const YEAR: i64 = 365 * DAY;
+    let elapsed = (now_ms - at_ms).max(0);
+    if elapsed < MINUTE {
+        opencode_i18n::t!("ui.message.time.justNow").to_owned()
+    } else if elapsed < HOUR {
+        relative(-(elapsed / MINUTE), Unit::Minute)
+    } else if elapsed < DAY {
+        relative(-(elapsed / HOUR), Unit::Hour)
+    } else if elapsed < WEEK {
+        relative(-(elapsed / DAY), Unit::Day)
+    } else if elapsed < MONTH {
+        relative(-(elapsed / WEEK), Unit::Week)
+    } else if elapsed < YEAR {
+        relative(-(elapsed / MONTH).min(11), Unit::Month)
+    } else {
+        relative(-(elapsed / YEAR), Unit::Year)
+    }
+}
+
+/// Sent-time tooltip on response duration (`SentTimeTooltip`, `message-content.tsx:130-163`, `opencode#67995`).
+fn sent_time_tooltip(at_ms: i64, now_ms: i64) -> String {
+    let rel = relative_age(at_ms, now_ms);
+    let abs = opencode_i18n::date::format(
+        opencode_i18n::date::Style::MonthDayYearTime,
+        crate::turn_errors::moment(rune::LocalTime::at(at_ms)),
+    );
+    format!("{rel} \u{00b7} {abs}")
+}
+
+pub(super) fn reply_meta<S: TimelineHost>(s: &S, t: &Transcript, message: usize) -> Vec<(String, bool, Option<String>)> {
     let mut items = Vec::new();
     let model = t.messages[..=message].iter().rev().find_map(|m| match m {
         Message::Assistant(a) => a.model.clone(),
@@ -387,10 +411,10 @@ pub(super) fn reply_meta<S: TimelineHost>(s: &S, t: &Transcript, message: usize)
     });
     // A narrow window leaves out the model (`message-content.tsx:1172`).
     if let Some(m) = model.filter(|m| (!m.id.is_empty() || !m.provider.is_empty()) && !crate::style::narrow()) {
-        items.push((s.model_name(&m), false));
+        items.push((s.model_name(&m), false, None));
         if !m.variant.is_empty() && m.variant != "default" {
             let mut v = m.variant.chars();
-            items.push((v.next().map(|c| c.to_uppercase().chain(v).collect()).unwrap_or_default(), true));
+            items.push((v.next().map(|c| c.to_uppercase().chain(v).collect()).unwrap_or_default(), true, None));
         }
     }
     let prompt = t.messages[..message].iter().rposition(|m| matches!(m, Message::User { .. } | Message::Note { .. }));
@@ -411,6 +435,7 @@ pub(super) fn reply_meta<S: TimelineHost>(s: &S, t: &Transcript, message: usize)
     });
     if let (Some(done), Some(from)) = (done, started.or(first_step)) {
         let total = ((done - from).max(0) as f64 / 1000.0).round() as i64;
+        let tip = (done > 0).then(|| sent_time_tooltip(done, s.now_ms()));
         items.push((
             if total < 60 {
                 opencode_i18n::t!("ui.message.duration.seconds", count = opencode_i18n::integer(total))
@@ -418,6 +443,7 @@ pub(super) fn reply_meta<S: TimelineHost>(s: &S, t: &Transcript, message: usize)
                 opencode_i18n::t!("ui.message.duration.minutesSeconds", minutes = opencode_i18n::integer(total / 60), seconds = opencode_i18n::integer(total % 60))
             },
             false,
+            tip,
         ));
     }
     // The turn's tokens per second through its last step (`session-timeline-row.tsx:550-564`), to
@@ -425,7 +451,7 @@ pub(super) fn reply_meta<S: TimelineHost>(s: &S, t: &Transcript, message: usize)
     // `routes/session/index.tsx:2065-2067`).
     let last = t.messages[message..end].iter().rposition(|m| matches!(m, Message::Assistant(_))).map_or(message, |n| message + n);
     if let Some(tps) = model::turn::tokens_per_second(&t.messages, last) {
-        items.push((opencode_i18n::t!("ui.message.tokensPerSecond", value = opencode_i18n::fraction_digits(tps, 1, 1)), false));
+        items.push((opencode_i18n::t!("ui.message.tokensPerSecond", value = opencode_i18n::fraction_digits(tps, 1, 1)), false, None));
     }
     items
 }
@@ -484,17 +510,7 @@ fn ends_with_code(src: &str) -> bool {
             last_code = false;
         }
     }
-    last_code
-}
-
-/// The Sources chip's width: 2 in, its tiles (or the globe), 6, its words, 8 out.
-pub(super) fn chip_width(c: &crate::sources_chip::Chip) -> f32 {
-    let label = match c.count {
-        0 => opencode_i18n::t!("ui.sources.none").to_owned(),
-        n => opencode_i18n::plural!("ui.sources.count", n),
-    };
-    let icons = if c.sites.is_empty() { 18.0 } else { 16.0 + 13.0 * (c.sites.len() - 1) as f32 };
-    2.0 + icons + 6.0 + rune::text::measure(&label, &[], TextStyle::new(12.0, 440.0).lh(16.0).tracking(0.05), None).0 + 8.0
+    last_code && fence.is_none()
 }
 
 // ---------------------------------------------------------------------------------------------

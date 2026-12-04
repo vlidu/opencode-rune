@@ -92,17 +92,11 @@ pub fn resolve_browser_tunnel_url(
         ));
     }
     let expected_pathname = format!("{prefix}{BROWSER_TUNNEL_PATH}");
-    let mut url = format!(
+    // `packages/protocol/src/groups/location.ts:6-15`: `location` query carries only `directory`.
+    Ok(format!(
         "{ws_scheme}://{authority}{expected_pathname}?location%5Bdirectory%5D={}",
         encode_component(&location.directory),
-    );
-    if let Some(ws) = &location.workspace_id
-        && !ws.is_empty()
-    {
-        url.push_str("&location%5Bworkspace%5D=");
-        url.push_str(&encode_component(ws));
-    }
-    Ok(url)
+    ))
 }
 
 /// Opens one authenticated binary WebSocket using a single-use ticket in
@@ -249,6 +243,14 @@ fn classify_ws_handshake_error(err: WsError) -> TunnelUpgradeError {
                     ),
                     status,
                 )
+            } else if matches!(status, 408 | 429 | 502 | 503 | 504) {
+                TunnelUpgradeError::with_status(
+                    TunnelUpgradeFailureKind::Transport,
+                    format!(
+                        "Browser stream tunnel upgrade hit transient HTTP {status}; retrying."
+                    ),
+                    status,
+                )
             } else {
                 TunnelUpgradeError::with_status(
                     TunnelUpgradeFailureKind::Blocked,
@@ -278,12 +280,16 @@ fn classify_ws_handshake_error(err: WsError) -> TunnelUpgradeError {
         other => {
             let msg = other.to_string();
             let upper = msg.to_ascii_uppercase();
-            if upper.contains("CERT")
-                || upper.contains("TLS")
-                || upper.contains("SSL")
-                || upper.contains("HOSTNAME")
-                || upper.contains("SELF_SIGNED")
-                || upper.contains("UNABLE_TO_VERIFY")
+            let is_transient_io = upper.contains("CONNECTION RESET")
+                || upper.contains("BROKEN PIPE")
+                || upper.contains("UNEXPECTED EOF")
+                || upper.contains("TIMED OUT");
+            if !is_transient_io
+                && (upper.contains("CERT")
+                    || upper.contains("SELF_SIGNED")
+                    || upper.contains("UNABLE_TO_VERIFY")
+                    || upper.contains("UNKNOWN ISSUER")
+                    || upper.contains("HOSTNAME"))
             {
                 TunnelUpgradeError::new(
                     TunnelUpgradeFailureKind::Tls,

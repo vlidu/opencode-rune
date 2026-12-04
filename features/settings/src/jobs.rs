@@ -16,6 +16,7 @@ use crate::pages::extensions;
 use crate::pages::plugin_update;
 use crate::pages::project::Field as ProjectField;
 use crate::pages::project_extensions::{Lsp, SkillPairs, configured_lsps_entries};
+use crate::pages::models_title::extract_global_title_model;
 use crate::pages::servers::global_shell;
 use crate::pages::worktrees::{self, Inspection, Skip, Target};
 
@@ -95,9 +96,18 @@ pub enum SettingsRequest {
         value: String,
         previous: String,
     },
+    LoadTitleModel {
+        key: ServerKey,
+    },
+    SetTitleModel {
+        key: ServerKey,
+        value: String,
+        previous: String,
+    },
     InspectWorktree {
         attempt: u64,
         directory: String,
+        project_worktree: String,
         active: Option<String>,
         linked: bool,
     },
@@ -191,6 +201,15 @@ pub enum SettingsReply {
         current: Option<String>,
     },
     ServerShellSaved {
+        key: ServerKey,
+        previous: String,
+        failed: Option<WireError>,
+    },
+    TitleModelLoaded {
+        key: ServerKey,
+        current: Option<String>,
+    },
+    TitleModelSaved {
         key: ServerKey,
         previous: String,
         failed: Option<WireError>,
@@ -380,8 +399,19 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
             let failed = srv.write("PATCH", "/api/experimental/config", Some(body)).err();
             SettingsReply::ServerShellSaved { key, previous, failed }
         }
-        SettingsRequest::InspectWorktree { attempt, directory, active, linked } => {
-            let inspection = worktrees::inspect_on_server(srv, &directory, active.as_deref(), linked);
+        SettingsRequest::LoadTitleModel { key } => {
+            let config = srv.get("/api/config").ok();
+            let current = config.as_ref().and_then(Value::as_array).map(|entries| extract_global_title_model(entries));
+            SettingsReply::TitleModelLoaded { key, current }
+        }
+        SettingsRequest::SetTitleModel { key, value, previous } => {
+            let model = if value.is_empty() { Value::Null } else { Value::String(value) };
+            let body = json!({ "agents": { "title": { "model": model } } });
+            let failed = srv.write("PATCH", "/api/experimental/config", Some(body)).err();
+            SettingsReply::TitleModelSaved { key, previous, failed }
+        }
+        SettingsRequest::InspectWorktree { attempt, directory, project_worktree, active, linked } => {
+            let inspection = worktrees::inspect_on_server(srv, &directory, &project_worktree, active.as_deref(), linked);
             SettingsReply::WorktreeInspected { attempt, inspection }
         }
         SettingsRequest::DeleteWorktree { attempt, target, force, active, linked } => {
@@ -390,20 +420,17 @@ pub fn execute_request(srv: &Server, request: SettingsRequest) -> SettingsReply 
             let blocked = if force {
                 None
             } else {
-                match worktrees::inspect_on_server(srv, &target.directory, active.as_deref(), linked) {
-                    Some(i) if i.active || i.linked || i.dirty => Some(Skip::Blocked(i)),
+                match worktrees::inspect_on_server(srv, &target.directory, &target.project_worktree, active.as_deref(), linked) {
+                    Some(i) if i.active || i.linked || i.dirty || i.unchecked => Some(Skip::Blocked(i)),
                     Some(_) => None,
                     None => Some(Skip::Failed(None)),
                 }
             };
             let result = match blocked {
                 Some(reason) => Err(reason),
-                None => {
-                    let body = json!({ "projectID": target.project, "directory": target.directory, "force": force });
-                    srv.write("DELETE", "/api/worktree", Some(body))
-                        .map(|_| ())
-                        .map_err(|e| Skip::Failed(Some(e.to_string())))
-                }
+                None => srv
+                    .remove_worktree_force(&target.project, &target.directory, force)
+                    .map_err(|e| Skip::Failed(Some(format_wire_error(&e)))),
             };
             SettingsReply::WorktreeDeleted { attempt, target, result }
         }
@@ -552,6 +579,21 @@ pub fn apply_reply(host: &mut dyn SettingsHost, reply: SettingsReply, tx: &mut T
             if let Some(e) = failed {
                 tx.instant();
                 host.settings_pages_mut().servers.shells.entry(key).or_default().current = previous;
+                host.toast_failed_wire(t!("common.requestFailed").into(), &e);
+            } else {
+                host.on_server_shell_changed(&key);
+            }
+        }
+        SettingsReply::TitleModelLoaded { key, current } => {
+            if let Some(current) = current {
+                tx.instant();
+                host.settings_pages_mut().title_model.values.insert(key, current);
+            }
+        }
+        SettingsReply::TitleModelSaved { key, previous, failed } => {
+            if let Some(e) = failed {
+                tx.instant();
+                host.settings_pages_mut().title_model.values.insert(key, previous);
                 host.toast_failed_wire(t!("common.requestFailed").into(), &e);
             }
         }

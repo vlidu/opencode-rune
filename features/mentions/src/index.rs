@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 
 use opencode_kit::model::SessionInfo;
+use opencode_kit::servers::ServerKey;
 use opencode_search::file_rank::file_tab_path;
 
 use crate::fuzzysort::{self, Target, rank_session_title};
@@ -38,6 +39,7 @@ pub(crate) struct Cache {
 
 #[derive(Clone, PartialEq, Eq)]
 struct SessionsKey {
+    server: ServerKey,
     route: Option<String>,
     directory: String,
     counts: (usize, usize, usize),
@@ -101,7 +103,8 @@ pub fn merged_roots<'a>(sessions: &'a [SessionInfo], extra: &'a [SessionInfo]) -
 /// clamped recency (`MentionsHost::session_active_ms`), not the open one.
 pub fn mention_sessions(host: &dyn MentionsHost) -> Vec<&SessionInfo> {
     let current = host.active_session_id();
-    let mut all: Vec<&SessionInfo> = merged_roots(host.sessions(), &host.mentions().found)
+    let server = host.server_key();
+    let mut all: Vec<&SessionInfo> = merged_roots(host.sessions(), host.mentions().found_sessions(&server))
         .into_iter()
         .filter(|s| Some(s.id.as_str()) != current && session_id_ok(&s.id))
         .collect();
@@ -131,11 +134,13 @@ pub fn recent_files_from_tabs(strip: &[String], active: Option<&str>) -> Vec<Str
 
 fn sessions_key(host: &dyn MentionsHost) -> SessionsKey {
     let stamp = host.sessions_stamp();
+    let server = host.server_key();
     SessionsKey {
         route: host.active_session_id().map(str::to_owned),
         directory: host.active_directory(),
-        counts: (host.sessions().len(), host.mentions().found.len(), stamp.tabs_len),
+        counts: (host.sessions().len(), host.mentions().found_sessions(&server).len(), stamp.tabs_len),
         stamp: (stamp.sessions, stamp.projects, stamp.tabs_version),
+        server,
     }
 }
 
@@ -192,11 +197,12 @@ pub fn mention_items(host: &dyn MentionsHost) -> Vec<Item> {
     } else {
         (m.paths_version().to_string(), m.file_index.len())
     };
+    let server = &sessions_key.server;
     let key = ItemsKey {
         query: query.to_owned(),
         sessions: sessions_key.clone(),
         files,
-        catalog: (m.references.len(), m.skills.len(), m.agents.len()),
+        catalog: (m.references(server).len(), m.skills(server).len(), m.agents(server).len()),
         recent,
     };
     let mut cache_ref = m.cache.borrow_mut();
@@ -221,7 +227,8 @@ pub fn mention_items(host: &dyn MentionsHost) -> Vec<Item> {
 /// Everything but the sessions, filtered and grouped (`useFilteredList`'s `filterItems`).
 fn context_items(host: &dyn MentionsHost, key: &ItemsKey, sessions: Vec<Item>) -> Vec<Item> {
     let m = host.mentions();
-    let references = m.references.iter().map(|r| Item {
+    let server = &key.sessions.server;
+    let references = m.references(server).iter().map(|r| Item {
         key: format!("reference:{}", r.path),
         kind: Kind::Reference,
         label: format!("@{}", r.name),
@@ -229,7 +236,7 @@ fn context_items(host: &dyn MentionsHost, key: &ItemsKey, sessions: Vec<Item>) -
         content: format!("@{}", r.name),
         recent: false,
     });
-    let skills = m.skills.iter().map(|s| Item {
+    let skills = m.skills(server).iter().map(|s| Item {
         key: format!("skill:{}", s.id),
         kind: Kind::Skill,
         label: format!("@{}", s.id),
@@ -237,7 +244,7 @@ fn context_items(host: &dyn MentionsHost, key: &ItemsKey, sessions: Vec<Item>) -
         content: format!("@{}", s.id),
         recent: false,
     });
-    let agents = m.agents.iter().map(|(name, _)| Item {
+    let agents = m.agents(server).iter().map(|(name, _)| Item {
         key: format!("agent:{name}"),
         kind: Kind::Agent,
         label: format!("@{name}"),
@@ -274,13 +281,21 @@ fn context_items(host: &dyn MentionsHost, key: &ItemsKey, sessions: Vec<Item>) -
 }
 
 /// `searchSessions`: not the open session; a bare `@` offers this project's, a query any whose
-/// title words it starts; this project's first, then the closer match, those in a tab, the
-/// newest; at most 5.
+/// title words it starts (or whose id matches an exact session-ID query); this project's first,
+/// then the closer match, those in a tab, the newest; at most 5.
 fn search_sessions(rows: &[Session], query: &str) -> Vec<Item> {
+    let exact_id = crate::parse_session_id_word(query);
     let mut found: Vec<(&Session, u8)> = rows
         .iter()
         .filter(|s| !query.is_empty() || s.local)
-        .filter_map(|s| Some((s, if query.is_empty() { 0 } else { rank_session_title(&s.title, query)? })))
+        .filter_map(|s| {
+            let rank = if query.is_empty() || exact_id == Some(s.id.as_str()) {
+                0
+            } else {
+                rank_session_title(&s.title, query)?
+            };
+            Some((s, rank))
+        })
         .collect();
     found.sort_by(|(a, x), (b, y)| b.local.cmp(&a.local).then(x.cmp(y)).then(b.open.cmp(&a.open)).then(b.updated.cmp(&a.updated)));
     found

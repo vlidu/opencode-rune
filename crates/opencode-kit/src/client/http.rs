@@ -52,9 +52,14 @@ const IDLE_REUSE: Duration = Duration::from_secs(4);
 /// Whether `base` names this machine, where no proxy belongs: a `HTTP_PROXY` set for the web
 /// would otherwise send the local server's (and a tunnel's) requests away.
 pub(crate) fn loopback(base: &str) -> bool {
-    let host = base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
-    let host = host.rsplit_once(':').map_or(host, |(h, p)| if p.parse::<u16>().is_ok() { h } else { host });
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]") || host.starts_with("127.")
+    let authority = base.trim().split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']').map_or(authority, |(h, _)| h)
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, p)| if p.parse::<u16>().is_ok() { h } else { authority })
+    };
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The agent a server's requests share (connections kept alive between them). A plain `http://`
@@ -166,6 +171,39 @@ impl Server {
         let first_byte = answer.first_byte;
         let (value, bytes, parsing) = answer.json("GET", path)?;
         Ok((value, crate::client::ReadTiming { first_byte, bytes, parsing }))
+    }
+
+    /// `GET path` of OpenCode's JSON within `timeout`.
+    pub fn get_within(&self, path: &str, timeout: Duration) -> Result<Value, WireError> {
+        self.get_json(path, None, timeout).map(|(v, _)| v)
+    }
+
+    /// Like [`Server::read`], waiting up to `timeout` for the answer.
+    pub fn read_within(&self, path: &str, timeout: Duration) -> Result<Value, WireError> {
+        self.get_json(path, self.media_refs.then_some(crate::client::MEDIA_CAPABILITY), timeout).map(|(v, _)| v)
+    }
+
+    /// Non-speculative message/inbox read for an explicitly opened session: always attaches
+    /// `X-OpenCode-Capabilities: experimental-media-uri` so the server may return `media:<hash>`
+    /// refs instead of multi-megabyte inline payloads (`packages/client/src/solid/data.ts`,
+    /// matching `read_message_page(..., explicit_open = true, ...)`).
+    pub fn read_media_refs(&self, path: &str) -> Result<Value, WireError> {
+        self.read_media_refs_within(path, Duration::from_secs(15))
+    }
+
+    /// Like [`Server::read_media_refs`], waiting up to `timeout` for the answer.
+    pub fn read_media_refs_within(&self, path: &str, timeout: Duration) -> Result<Value, WireError> {
+        self.get_json(path, Some(crate::client::MEDIA_CAPABILITY), timeout).map(|(v, _)| v)
+    }
+
+    /// Reads a session message page with inline payloads (no `media:` ref capability header) for
+    /// self-contained session exports; raises the body budget to `SINGLE_MESSAGE_INLINE_LIMIT`
+    /// when `single_message` is true.
+    pub(crate) fn read_inline_page(&self, path: &str, single_message: bool) -> Result<Value, WireError> {
+        let limit = if single_message { SINGLE_MESSAGE_INLINE_LIMIT } else { MESSAGE_INLINE_LIMIT };
+        self.exchange_with_limit("GET", path, None, Some(Duration::from_secs(60)), &[], limit)?
+            .json("GET", path)
+            .map(|(v, _, _)| v)
     }
 
     /// Raw bytes from `path` up to `limit` bytes (for explicit binary viewers such as Office

@@ -95,13 +95,16 @@ impl ActiveSync {
         delay
     }
 
-    fn take_due(&mut self, now: f64) -> Option<f64> {
-        let due = self.retry_at?;
-        if due <= now + 1e-9 {
+    fn is_due(&self, now: f64) -> bool {
+        self.retry_at.is_some_and(|due| due <= now + 1e-9)
+    }
+
+    fn take_due(&mut self, now: f64) -> bool {
+        if self.is_due(now) {
             self.retry_at = None;
-            Some(0.0)
+            true
         } else {
-            Some(due - now)
+            false
         }
     }
 }
@@ -176,9 +179,13 @@ pub fn step_link(s: &mut App, server: &str, event: opencode_kit::servers::link::
     use opencode_kit::servers::link::Effect;
     let mut state = s.services.server_links.state(server);
     let was = state.dropped();
+    let was_signed_out = matches!(state, Link::SignedOut);
     let opened = matches!(event, Event::StreamUp);
+    let stream_down = matches!(event, Event::StreamDown { .. });
     let effects = state.step(event);
     let dropped = state.dropped();
+    let signed_out = matches!(state, Link::SignedOut);
+    let up = !dropped && !matches!(state, Link::SignedOut | Link::Incompatible);
     if state == Link::Online {
         s.services.server_links.states.remove(server);
     } else {
@@ -186,9 +193,15 @@ pub fn step_link(s: &mut App, server: &str, event: opencode_kit::servers::link::
     }
     // The stream opening says the server's alive for as long as it stays up (its heartbeat), so
     // the health poll leaves it be; its dropping is the first word that the server went, and the
-    // poll asks at once and again every 10 s.
+    // poll asks at once and again every 10 s. A 401/403 on the event stream nudges health right
+    // away too, so a managed sidecar re-reads service.json / reconnects and remote servers update
+    // their auth state immediately.
+    let key = opencode_kit::servers::ServerKey::new(server);
     if opened || was != dropped {
-        crate::servers::health::streaming(s, &opencode_kit::servers::ServerKey::new(server), !dropped, tx);
+        crate::servers::health::streaming(s, &key, up, tx);
+    }
+    if stream_down && signed_out && !was_signed_out {
+        crate::servers::health::nudge(s, &key, tx);
     }
     let mut changed = false;
     for effect in effects {
@@ -278,16 +291,10 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
         changed |= step_link(s, &server, Event::Tick { now }, tx);
     }
     // A `&mut` borrow of `stops` is a write that rebuilds every region reading it (the composer
-    // dock): borrow it only when a retry is set, not on every poll.
-    if rune::Tracked::untracked(&s.stops).active_sync.retry_at.is_some()
-        && let Some(remaining) = s.stops.active_sync.take_due(now)
-    {
-        if remaining <= 0.0 {
-            request_active(s, false);
-            crate::windows::peer::touch(s);
-        } else {
-            tx.wake_after(Duration::from_secs_f64(remaining));
-        }
+    // dock): borrow it only when the retry armed by `active_failed` is actually due.
+    if rune::Tracked::untracked(&s.stops).active_sync.is_due(now) && s.stops.active_sync.take_due(now) {
+        request_active(s, false);
+        crate::windows::peer::touch(s);
     }
     changed
 }

@@ -442,7 +442,7 @@ pub fn is_current(s: &App, r: &PinRef) -> bool {
 }
 
 pub fn holds(s: &App, tab: &Tab) -> bool {
-    if tab.is_draft() || !s.settings.navigation_prototype() {
+    if tab.is_draft() || !(s.settings.navigation_prototype() || s.settings.new_navigation_enabled()) {
         return false;
     }
     let r = PinRef::new(tab.server.clone(), tab.id.clone());
@@ -450,7 +450,7 @@ pub fn holds(s: &App, tab: &Tab) -> bool {
 }
 
 pub fn holds_session(s: &App, server: &ServerKey, id: &str) -> bool {
-    if !s.settings.navigation_prototype() {
+    if !(s.settings.navigation_prototype() || s.settings.new_navigation_enabled()) {
         return false;
     }
     state(s).doc.is_pinned(&PinRef::new(server.clone(), id))
@@ -466,14 +466,40 @@ pub fn visible_in_group<'a>(s: &App, group: &'a PinGroup) -> Vec<&'a PinRef> {
     }
 }
 
-/// Visible pinned sessions in display order (used for ⌘1–9 numbering and keyboard tab stepping).
-pub fn visible_refs(s: &App) -> Vec<PinRef> {
+/// Pinned items belonging to visible (non-hidden) servers (`visibleItems`,
+/// `packages/app/src/shell/titlebar/pinned-area.tsx:79-86`, `opencode#67520`).
+pub fn visible_items(s: &App) -> Vec<PinItem> {
     let doc = &state(s).doc;
     let mut out = Vec::new();
     for item in &doc.items {
         match item {
-            PinItem::Session(r) => out.push(r.clone()),
-            PinItem::Group(g) => out.extend(visible_in_group(s, g).into_iter().cloned()),
+            PinItem::Session(r) if !crate::servers::registry::is_hidden(s, &r.server) => {
+                out.push(PinItem::Session(r.clone()));
+            }
+            PinItem::Group(g) => {
+                let sessions: Vec<PinRef> = g
+                    .sessions
+                    .iter()
+                    .filter(|r| !crate::servers::registry::is_hidden(s, &r.server))
+                    .cloned()
+                    .collect();
+                if !sessions.is_empty() {
+                    out.push(PinItem::Group(PinGroup { sessions, ..g.clone() }));
+                }
+            }
+            PinItem::Session(_) => {}
+        }
+    }
+    out
+}
+
+/// Visible pinned sessions in display order (used for ⌘1–9 numbering and keyboard tab stepping).
+pub fn visible_refs(s: &App) -> Vec<PinRef> {
+    let mut out = Vec::new();
+    for item in visible_items(s) {
+        match item {
+            PinItem::Session(r) => out.push(r),
+            PinItem::Group(g) => out.extend(visible_in_group(s, &g).into_iter().cloned()),
         }
     }
     out
@@ -497,15 +523,6 @@ pub fn close(s: &mut App, r: &PinRef, tx: &mut Tx) {
     if let Some(uid) = open {
         s.close_tab(&uid, tx);
     }
-}
-
-pub fn open_by_uid(s: &mut App, uid: &str, tx: &mut Tx) -> bool {
-    let found = visible_refs(s).into_iter().find(|r| r.uid() == uid);
-    if let Some(r) = found {
-        open_pin(s, &r, tx);
-        return true;
-    }
-    false
 }
 
 pub fn new_group(s: &mut App, r: PinRef) {
@@ -576,6 +593,10 @@ pub fn menu_lines(s: &App, server: &ServerKey, session_id: &str) -> Vec<Line> {
     }
     if current_group.is_some() {
         sub = sub.separator().item(Item::new("pin:group-out", t!("tabs.groups.removeFromGroup")));
+    }
+    // New navigation groups sessions in `navigation.groups`, not in pin folders (`pinned-area.tsx:629`).
+    if s.settings.new_navigation_enabled() {
+        return vec![Line::Extra(pin_item)];
     }
     vec![
         Line::Extra(pin_item),

@@ -16,6 +16,8 @@ pub mod navigation_switch;
 pub mod pins;
 pub mod recently_closed;
 pub mod sections;
+pub mod snooze;
+pub mod strip_motion;
 
 use opencode_servers::tabs as doc;
 use opencode_kit::servers::{ServerKey, TabKey};
@@ -134,11 +136,62 @@ fn fnv(text: &str) -> u32 {
     text.bytes().fold(0x811c_9dc5, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
 }
 
+/// Line-break characters that split a text run onto multiple lines in Parley / Unicode UAX #14.
+fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Collapses runs of whitespace (tabs, line breaks, repeated spaces) into single spaces.
+fn collapse_inline_whitespace(s: &str) -> String {
+    if !s.contains(|c: char| c.is_whitespace() && c != ' ') && !s.contains("  ") {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut in_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !in_space {
+                out.push(' ');
+                in_space = true;
+            }
+        } else {
+            out.push(ch);
+            in_space = false;
+        }
+    }
+    out
+}
+
+/// Single-line title for an unsent draft: the first non-empty line with internal whitespace
+/// collapsed to single spaces, or "New session" when blank.
+///
+/// Matches official `packages/app/src/shell/navigation/source.ts:146` and
+/// `packages/app/src/shell/titlebar/inbox.tsx:436` (`draftText(...).split("\n")[0]`), while also
+/// splitting on `\r` and Unicode line/paragraph separators so multi-line drafts never wrap inside
+/// a fixed-height sidebar row.
+pub fn draft_title(raw: Option<&str>) -> String {
+    raw.and_then(|text| {
+        text.split(is_line_break).find_map(|line| {
+            let trimmed = line.trim();
+            (!trimmed.is_empty()).then(|| collapse_inline_whitespace(trimmed))
+        })
+    })
+    .unwrap_or_else(|| opencode_i18n::t!("command.session.new").to_owned())
+}
+
 /// A tab's label: drafts, sessions still starting and untitled sessions all read "Session", as
-/// a missing or timestamped fallback title does (`sessionTabTitle`).
+/// a missing or timestamped fallback title does (`sessionTabTitle`). Any embedded line breaks or
+/// non-space whitespace are collapsed to single spaces so sidebar rows stay single-line.
 pub fn tab_title(title: &str) -> String {
-    let fallback = ["New session - ", "Child session - "].iter().any(|p| title.strip_prefix(p).is_some_and(is_iso_stamp));
-    if title.is_empty() || fallback { opencode_i18n::t!("session.tab.session").into() } else { title.to_owned() }
+    let trimmed = title.trim();
+    let fallback = ["New session - ", "Child session - "].iter().any(|p| trimmed.strip_prefix(p).is_some_and(is_iso_stamp));
+    if trimmed.is_empty() || fallback {
+        opencode_i18n::t!("session.tab.session").into()
+    } else if trimmed.contains(|c: char| is_line_break(c) || (c.is_whitespace() && c != ' ')) {
+        collapse_inline_whitespace(trimmed)
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// `2026-07-11T09:20:00.000Z`, as JavaScript's `toISOString` writes it.
@@ -234,21 +287,35 @@ impl Closed {
     /// Takes the newest closed tab that isn't open again (or `target`'s), dropping stale ones
     /// passed on the way (`takeClosedTab`).
     pub fn take(&mut self, open: &[Tab], target: Option<&str>) -> Option<ClosedTab> {
-        let taken = self.take_entry(open, target)?;
+        self.take_skip(open, target, |_| false)
+    }
+
+    /// `take`, skipping entries matched by `skip` (e.g. tabs on hidden servers) while leaving
+    /// skipped entries in place so unhiding restores them (`packages/app/src/shell/tabs/closed.ts`,
+    /// `opencode#67520`).
+    pub fn take_skip(&mut self, open: &[Tab], target: Option<&str>, skip: impl Fn(&ClosedTab) -> bool) -> Option<ClosedTab> {
+        let taken = self.take_entry(open, target, skip)?;
         self.1.retain(|(id, _)| *id != taken.tab.id);
         Some(taken)
     }
 
-    fn take_entry(&mut self, open: &[Tab], target: Option<&str>) -> Option<ClosedTab> {
+    fn take_entry(&mut self, open: &[Tab], target: Option<&str>, skip: impl Fn(&ClosedTab) -> bool) -> Option<ClosedTab> {
         let is_open = |e: &ClosedTab| open.iter().any(|t| t.kind == e.tab.kind && t.is(&e.tab.server, &e.tab.id));
         if let Some(id) = target {
             let at = self.0.iter().rposition(|e| e.tab.id == id)?;
             return (!is_open(&self.0[at])).then(|| self.0.remove(at));
         }
-        while let Some(e) = self.0.pop() {
-            if !is_open(&e) {
-                return Some(e);
+        let mut i = self.0.len();
+        while i > 0 {
+            i -= 1;
+            if is_open(&self.0[i]) {
+                self.0.remove(i);
+                continue;
             }
+            if skip(&self.0[i]) {
+                continue;
+            }
+            return Some(self.0.remove(i));
         }
         None
     }

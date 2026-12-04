@@ -118,7 +118,7 @@ string_enum! {
         ServerAdd = "server.add",
         /// The menu of each server row in Settings › Servers. `run` receives the row's server key.
         ServerRow = "server.row",
-        /// A timeline message's action and context menu. `when`, `enabled`, and `run` receive the message id (and optional context table `{ sessionId, messageId, role, text }`).
+        /// A timeline message's action and context menu. `when`, `enabled`, and `run` receive the message id (and optional context object `{ sessionId, messageId, role, text }`).
         SessionMessage = "session.message",
     }
 }
@@ -520,7 +520,7 @@ string_enum! {
         Branch = "branch",
         /// One session turn's changes.
         Turn = "turn",
-        /// An in-memory custom diff created with `Diff:FromFiles` or `Diff:FromPatch`.
+        /// An in-memory custom diff created with `Diff.FromFiles` or `Diff.FromPatch`.
         Custom = "custom",
     }
 }
@@ -714,6 +714,22 @@ string_enum! {
         KeyDown = "key-down",
         /// A key went up while a `ui.surface` had keyboard focus.
         KeyUp = "key-up",
+        /// A pointer drag gesture updated on an element with `onDrag`.
+        Drag = "drag",
+        /// An inline link inside `ui.rich` was activated (`href` holds its target).
+        Link = "link",
+    }
+}
+
+string_enum! {
+    /// A pointer drag gesture's phase (`onDrag`).
+    pub enum DragPhase {
+        /// The pointer pressed down to start the drag.
+        Down = "down",
+        /// The pointer moved during the drag.
+        Move = "move",
+        /// The pointer was released to end the drag.
+        Up = "up",
     }
 }
 
@@ -750,7 +766,7 @@ string_enum! {
 }
 
 string_enum! {
-    /// How `Layout:OpenPanel` places or activates a panel tab.
+    /// How `Layout.OpenPanel` places or activates a panel tab.
     pub enum OpenPanelMode {
         /// Opens or focuses the tab, replacing any preview tab. The default.
         Open = "open",
@@ -818,11 +834,11 @@ string_enum! {
 string_enum! {
     /// How serious a console line is.
     pub enum ConsoleLevel {
-        /// `print` and `Console:Log`, and the host's own notes such as reloads.
+        /// `console.log`, `console.info`, `console.debug`, and `Console.Log`, plus the host's own notes such as reloads.
         Info = "info",
-        /// `warn` and `Console:Warn`.
+        /// `console.warn` and `Console.Warn`.
         Warn = "warn",
-        /// An error a plugin raised or wrote with `Console:Error`.
+        /// An error a plugin raised or wrote with `console.error` or `Console.Error`.
         Error = "error",
     }
 }
@@ -978,7 +994,7 @@ string_enum! {
 }
 
 string_enum! {
-    /// Assistive technology announcement priority for `App:Announce`.
+    /// Assistive technology announcement priority for `App.Announce`.
     pub enum AnnouncePoliteness {
         /// Speaks when the screen reader finishes its current utterance.
         Polite = "polite",
@@ -998,7 +1014,7 @@ string_enum! {
 }
 
 string_enum! {
-    /// File change status for entries passed to `Diff:FromFiles`.
+    /// File change status for entries passed to `Diff.FromFiles`.
     pub enum CustomDiffFileStatus {
         /// Newly created file.
         Added = "added",
@@ -1012,7 +1028,7 @@ string_enum! {
 }
 
 string_enum! {
-    /// Output encoding returned by `AudioCaptureHandle:StopAsync`.
+    /// Output encoding returned by `AudioCaptureHandle.StopAsync`.
     pub enum AudioCaptureFormat {
         /// RIFF/WAVE 16-bit signed PCM container.
         Wav = "wav",
@@ -1062,11 +1078,11 @@ string_enum! {
 }
 
 string_enum! {
-    /// How `Http:FetchAsync` returns the response body.
+    /// How `Http.FetchAsync` returns the response body.
     pub enum HttpResponseType {
         /// Decode the body as UTF-8 text (default, up to 16 MiB).
         Text = "text",
-        /// Return the raw body as a Luau `buffer` in `bytes` (up to 64 MiB).
+        /// Return the raw body as a `Uint8Array` in `bytes` (up to 64 MiB).
         Bytes = "bytes",
     }
 }

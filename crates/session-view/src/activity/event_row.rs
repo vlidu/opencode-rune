@@ -12,13 +12,15 @@ use crate::focus::FocusExt;
 use crate::palette::Pal;
 use crate::style::{INSTANT, ROW_GAP, TOOL_CODE, UI, UI_MED, arrow, readable};
 
-/// The row of `events` in session `session`; `open` lists them, a press on the label runs `press`,
-/// and clicking the nested rail runs `collapse` (which only collapses and never re-opens mid-fold).
-/// Nothing when nothing in it has happened yet.
+/// The row of `events` in session `session` under disclosure `key`; `open` lists them, a press on
+/// the label runs `press`, and clicking the nested rail runs `collapse` (which only collapses and
+/// never re-opens mid-fold). Nothing when nothing in it has happened yet.
+#[allow(clippy::too_many_arguments)]
 pub fn view<S: TimelineHost>(
     s: &S,
     p: &Pal,
     session: &str,
+    key: &str,
     events: &[Event],
     open: bool,
     press: impl Fn(&mut S, &mut Tx) + 'static,
@@ -69,7 +71,10 @@ pub fn view<S: TimelineHost>(
     }
     // The trigger is the row's own `trigger`, which a fold holds in place (`disclosure::toggle_group`).
     let c = col().w_full().child(trigger);
-    if !open || items.is_empty() {
+    // Shutting, the list stays mounted under the row's clip while its height falls; its wrapper
+    // is there open and shut alike, so the list never remounts on the way out.
+    let shutting = crate::disclosure::is_shutting(s, key);
+    if items.is_empty() || (!open && !shutting) {
         return c;
     }
     // Rows 28 tall around a 16 pt line, 4 apart: 16 from text to text (`--timeline-gap-s`).
@@ -77,7 +82,8 @@ pub fn view<S: TimelineHost>(
     for (k, e) in items.into_iter().enumerate() {
         list = list.child(item(s, p, session, k, e));
     }
-    c.child(crate::disclosure::reveal(s.knobs(), crate::style::nested_collapsible(p, ROW_GAP, list, collapse)))
+    let body = crate::disclosure::reveal(s.knobs(), crate::style::nested_collapsible(p, ROW_GAP, list, collapse));
+    c.child(crate::disclosure::body_slot(body, shutting))
 }
 
 /// One shell an events row lists (`TimelineEventItem`): "Shell", its command on one line as a
@@ -203,13 +209,11 @@ fn state_ink(p: &Pal, m: Mark) -> Color {
 
 /// A subagent's event, a row of its own (`TimelineEventItem`, anomalyco/opencode #65164):
 /// a 3x10 rounded coloured bar and its status word in the state's colour, its agent's name in
-/// muted ("Explore Agent"), and its task when it names one. 28 tall around its 16 pt line like
-/// the timeline's other rows; no hover fill or title underline, keeping focus ring and click-to-open.
+/// muted ("Explore", none for `general`: [`events::agent_name`]), and its task when it names
+/// one. 28 tall around its 16 pt line like the timeline's other rows; no hover fill or title
+/// underline, keeping focus ring and click-to-open.
 pub fn subagent<S: TimelineHost>(s: &S, p: &Pal, session: &str, e: &Event) -> El {
-    let name = match e.agent.as_deref().filter(|a| !a.is_empty()) {
-        Some(agent) => opencode_i18n::t!("ui.timeline.subagent.name", name = opencode_kit::model::capitalize(agent)),
-        None => opencode_i18n::t!("ui.tool.agent.default").to_owned(),
-    };
+    let name = events::agent_name(e.agent.as_deref()).unwrap_or_default();
     let status = events::subagent_status(e);
     let ink = state_ink(p, Mark::of(e));
     let title = e.title.clone().unwrap_or_default();
@@ -221,7 +225,7 @@ pub fn subagent<S: TimelineHost>(s: &S, p: &Pal, session: &str, e: &Event) -> El
     let shown_title = crate::tools::plain::one_line(&title);
     let line = row().key("subagent").h(28.0).gap(8.0).center_y().shrink().min_w(0.0).label(said)
         .child(badge)
-        .child(text(name.clone()).key("subagent-agent").font(UI).color(p.muted))
+        .children((!name.is_empty()).then(|| text(name.clone()).key("subagent-agent").font(UI).color(p.muted)))
         .children((!shown_title.is_empty()).then(|| text(shown_title).key("title").dir(rune::Direction::Auto).font(UI).color(p.text).truncate_fade().shrink().min_w(0.0)))
         .children(crate::tools::codemode::repeat_badge(p, e.count));
     let Some(child) = child else { return row().w_full().child(line.role("group")) };

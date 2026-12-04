@@ -103,6 +103,9 @@ pub enum Fold {
 pub struct Display {
     pub phase: Phase,
     pub fold: Fold,
+    /// A body the reader is closing still folds shut: it stays mounted under its row's clip
+    /// until the fold lands, then it drops.
+    pub shutting: bool,
 }
 
 impl Display {
@@ -116,8 +119,13 @@ impl Display {
             ToolStatus::Completed => Phase::Completed,
             ToolStatus::Error => Phase::Errored,
         };
-        let fold = if opens && crate::disclosure::is_open(s, &key(c.id), default_open(s, c)) { Fold::Expanded } else { Fold::Collapsed };
-        Display { phase, fold }
+        let disclosure = key(c.id);
+        let open = opens && crate::disclosure::is_open(s, &disclosure, default_open(s, c));
+        // A body springing shut stays mounted under its row's clip until the fold lands, so it
+        // slides away with the height rather than vanishing from the frame the press lands in.
+        let shutting = opens && !open && crate::disclosure::is_shutting(s, &disclosure);
+        let fold = if open { Fold::Expanded } else { Fold::Collapsed };
+        Display { phase, fold, shutting }
     }
 
     /// Still being written or running: its title shimmers.
@@ -127,6 +135,11 @@ impl Display {
 
     pub fn open(self) -> bool {
         self.fold == Fold::Expanded
+    }
+
+    /// Whether what it opened draws now: open, or folding shut under its row's clip.
+    pub fn mounted(self) -> bool {
+        self.open() || self.shutting
     }
 }
 
@@ -179,7 +192,7 @@ pub fn shows_body_with<S: TimelineHost>(s: &S, cx: Ctx, c: &Call, after_changes:
             has_err || matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open()
         }
         "shell" | "bash" => matches!(log::Excerpt::new(console::current_output(s, c)), log::Excerpt::Ends { .. }) || Display::of(s, cx, c, true).open(),
-        "execute" if s.full_codemode(cx.session) => {
+        "execute" if s.full_codemode(cx.session) && !s.flatten_code_mode() => {
             let call = if crate::activity::rules::stopped(c.status, c.metadata) {
                 Call { status: &ToolStatus::Completed, ..*c }
             } else {
@@ -229,7 +242,7 @@ pub fn view_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, after_chang
             "shell" | "bash" => console::shell(s, p, cx, c),
             // Under `full_codemode`, keep scripts as one flat Execute block (`tool-display.tsx:84,102`,
             // `opencode#67434`); a stopped flat script draws as completed rather than failed.
-            "execute" if s.full_codemode(cx.session) => {
+            "execute" if s.full_codemode(cx.session) && !s.flatten_code_mode() => {
                 if crate::activity::rules::stopped(c.status, c.metadata) {
                     let call = Call { status: &ToolStatus::Completed, ..*c };
                     execute::execute(s, p, cx, &call, after_changes)
@@ -288,13 +301,15 @@ pub fn cached<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], build: i
 
 fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_changes: bool, build: impl FnOnce() -> El) -> El {
     let Some(first) = calls.first() else { return col() };
-    if !s.reduced_motion() && calls.iter().any(|c| busy(c.status, cx.live)) {
+    // Busy tool shimmers stay animated under reduced motion (`opencode#67976`).
+    if calls.iter().any(|c| busy(c.status, cx.live)) {
         return build();
     }
     let mut h = std::hash::DefaultHasher::new();
     (cx.session, cx.live, cx.sticky.to_bits(), crate::scroller::device_scale().to_bits(), p.theme, p.generation, p.dark, opencode_i18n::locale().id(), crate::style::hover_none(), s.reduced_motion(), s.session_directory(cx.session), s.timeline_detail()).hash(&mut h);
-    (s.full_codemode(cx.session), after_changes).hash(&mut h);
-    let flat = s.full_codemode(cx.session);
+    let flatten = s.flatten_code_mode();
+    let flat = s.full_codemode(cx.session) && !flatten;
+    (s.full_codemode(cx.session), flatten, after_changes).hash(&mut h);
     let copied = crate::copied::current(s);
     for c in calls {
         (c.id, c.name, std::mem::discriminant(c.status), s.tool_row_action_version(c.id)).hash(&mut h);
@@ -307,12 +322,10 @@ fn cached_with<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, calls: &[Call], after_c
         }
         // The output the host read from the call's shell (`console::follow`).
         console::follow(c, |_| false).and_then(|(id, _)| s.shell_output(id)).map(str::len).hash(&mut h);
-        // Each part of it the reader touched, and how: one shut where it opens by default reads
-        // apart from one never touched.
-        let own = key(c.id);
-        let mut touched: Vec<(&String, bool)> = s.expanded().touched().filter(|(k, _)| k.starts_with(&own)).collect();
-        touched.sort_by(|a, b| a.0.cmp(b.0));
-        touched.hash(&mut h);
+        // Each part of it the reader touched, and how it stands: open, shut or folding shut
+        // read apart from one another, and from one never touched (a shut that opens by default
+        // must rebuild as shut the moment its fold lands, or its console never unmounts).
+        s.expanded().stamp(&key(c.id)).hash(&mut h);
         copied.iter().filter(|k| k.contains(c.id)).for_each(|k| k.hash(&mut h));
     }
     // The memo keys its root with its own id, so the row keeps its keys one level down.
@@ -484,10 +497,11 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
             .hover_group_focus()
             // The arrow fades in under the pointer (`collapsible.css:26-29`).
             .hover_motion(HOVER_FADE, HOVER_FADE)
-            .on_press_tx(crate::disclosure::set::<S>(k, d.open(), id));
+            .on_press_tx(crate::disclosure::set::<S>(k, default_open(s, c), id));
     }
+    let code_act = source_execute_code_action(s, p, cx.session, c);
     let host = s.tool_row_action(p, cx.session, c);
-    let actions: Vec<El> = action.into_iter().chain(host).collect();
+    let actions: Vec<El> = action.into_iter().chain(code_act).chain(host).collect();
     // The subtitle a shell or execute drops while open fades out as the arrow and the buttons
     // beside it slide over.
     let line = row().key("line").w_full().h(28.0).gap(2.0).center_y().animate_layout();
@@ -501,9 +515,28 @@ pub fn trigger<S: TimelineHost>(s: &S, p: &Pal, cx: Ctx, c: &Call, d: Display, t
 
 fn title<S: TimelineHost>(s: &S, p: &Pal, t: &str, font: rune::TextStyle, d: Display) -> El {
     if d.busy() {
-        return crate::working::shimmer(s, p, t, font, 0.0).key("title");
+        return crate::working::shimmer(s, p, t, font).key("title");
     }
     text(t.to_owned()).key("title").font(font).color(p.muted)
+}
+
+/// Hover-only `</>` button that opens `ExecuteDetails` for the parent `execute` script of a
+/// flattened row when `flatten_code_mode` is enabled (`ExecuteCodeAction`,
+/// `packages/session-ui/src/timeline-next/tools/script.tsx:52-97`, `opencode#67515`).
+pub(super) fn source_execute_code_action<S: TimelineHost>(s: &S, p: &Pal, session: &str, c: &Call) -> Option<El> {
+    if !s.flatten_code_mode() {
+        return None;
+    }
+    let script_error = c.name == "execute" && c.metadata["scriptError"].as_bool() == Some(true);
+    if c.name == "execute" && !script_error {
+        return None;
+    }
+    if c.metadata["fromExecute"].as_bool() != Some(true) {
+        return None;
+    }
+    let source_id = c.metadata["sourceCallID"].as_str()?;
+    let viewable = s.with_transcript(session, |t| details::can_view_code(t, source_id)).unwrap_or(false);
+    viewable.then(|| execute::view_code_button::<S>(p, session, source_id).ml(4.0))
 }
 
 /// A tool with nothing to open: its trigger line, the hover group its buttons follow.
@@ -522,7 +555,14 @@ pub fn body(content: El, rail: bool, gap: f32) -> El {
 /// the hover group its buttons follow.
 pub fn disclosure<S: TimelineHost>(s: &S, line: El, d: Display, content: impl FnOnce() -> El) -> El {
     let c = col().w_full().hover_group_focus().child(line);
-    if d.open() { c.child(crate::disclosure::reveal(s.knobs(), content())) } else { c }
+    if !d.mounted() {
+        return c;
+    }
+    let body = crate::disclosure::reveal(s.knobs(), content());
+    // Shutting, the body's height drops on the press frame so the row springs at once, while
+    // what it showed stays painted under the row's clip until the fold lands. The wrapper is
+    // there open and shut alike, so the body never remounts on its way out.
+    c.child(crate::disclosure::body_slot(body, d.shutting))
 }
 
 /// The call's text result: what it streams while running, else what it returned.

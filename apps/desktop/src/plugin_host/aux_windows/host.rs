@@ -43,9 +43,9 @@ pub static AUX_HOST: opencode_kernel::Slot<AuxHostSlot> = opencode_kernel::Slot:
 thread_local! {
     /// UI-thread mailbox of freshly rendered `El` subtrees keyed by process-wide unique `mailbox_key`.
     static MAILBOX: RefCell<HashMap<u64, El>> = RefCell::new(HashMap::new());
-    /// Active `(parent_app, optional_aux_waker)` while rendering an auxiliary window's Luau `render`.
+    /// Active `(parent_app, optional_aux_waker)` while rendering an auxiliary window's JS `render`.
     static AUX_RENDER_CTX: RefCell<Option<(AppHandle<App>, Option<rune::Waker>)>> = const { RefCell::new(None) };
-    /// UI-thread fallback queue for any `cx::Request`s raised outside the UI trampoline.
+    /// UI-thread fallback queue for any `cx::Request`s raised outside the native event router.
     static PENDING_FORWARD: RefCell<HashMap<u64, Vec<(Rc<str>, crate::plugin_host::cx::Request)>>> =
         RefCell::new(HashMap::new());
 }
@@ -89,7 +89,7 @@ pub(super) fn with_aux_render_context<R>(
     f()
 }
 
-/// Active `(parent_app, aux_waker)` when the current Luau render is building an auxiliary window.
+/// Active `(parent_app, aux_waker)` when the current plugin render is building an auxiliary window.
 pub fn aux_render_context() -> Option<(AppHandle<App>, Option<rune::Waker>)> {
     AUX_RENDER_CTX.with(|cell| cell.borrow().clone())
 }
@@ -128,7 +128,7 @@ pub fn set_aux_focused_embed(app: &mut App, tab_id: Option<u64>) {
     }
 }
 
-/// Safety-net forwarder for any `cx::Request`s raised by callbacks that bypassed the trampoline.
+/// Safety-net forwarder for any `cx::Request`s raised by callbacks that bypassed the event router.
 pub fn forward_requests(app: &mut App) {
     let Some(parent) = parent_app(app) else { return };
     let asked = crate::plugin_host::cx::take_asked(app);

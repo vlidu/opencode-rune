@@ -5,7 +5,7 @@ mod pane;
 mod strip;
 
 use opencode_ui::keymap::Bind;
-use rune::{Anim, AnimExt, Curve, Cursor, Cx, Drag, Easing, El, Icon, Phase, Spring, Tx, col, el, icon};
+use rune::{Anim, Curve, Cursor, Cx, Drag, Easing, El, Icon, Phase, Spring, Tx, col, el, icon};
 use opencode_ui::palette::{Elevate as _, Pal};
 
 use crate::SessionPane;
@@ -91,8 +91,8 @@ static LAYOUT_RIGHT_FULL: Icon = Icon {
 /// A region: a keystroke elsewhere builds none of it, nor resolves its tabs (each panel's `list`).
 /// What isn't `Tracked` is its inputs: the palette, the chrome, the laid width, the reserve, the
 /// plugins' versions and whether the composer has the keyboard.
-/// `main` is the main area's origin, which the column paints contained against (inside the region,
-/// so a reused region's root is the one it built).
+/// `main` is the main area's origin, used for the outer region's containment and to align the
+/// column's top edge (`layer_top`) to `<main>`'s pixel grid.
 pub fn side_region<H: PanelsHost + 'static>(
     host: &H,
     p: &Pal,
@@ -162,7 +162,8 @@ fn side_region_in<H: PanelsHost + 'static>(
     // The column's opacity track exists before the first open. Its heavy body mounts only if
     // this session has shown it; another session's pane never pays for it here.
     // `session-side-panel-content` (`screen.tsx:521`, `will-change-[opacity]`) opens its own
-    // composited layer inside `<main>`, so its origin snaps inside `<main>`'s snapped origin.
+    // composited layer: `layer_top` aligns vertically with `<main>`, while `paint_contained_self`
+    // locks horizontal snapping to the panel's own left edge during resizes and `SIDE_SPRING` slides.
     let chrome = host.panel_chrome();
     let col_bottom = (if col_open { 8.0 + bottom_reserve } else { 8.0 }) + chrome.foot;
     let top = chrome.top;
@@ -175,7 +176,7 @@ fn side_region_in<H: PanelsHost + 'static>(
         .key("side-column")
         .pin(Some(bleed), Some(layer_top), None, Some(col_bottom - (layer_top - top)))
         .w(w)
-        .paint_contained([main[0], layer_top])
+        .paint_contained_self()
         .opacity(if col_open { 1.0 } else { 0.0 })
         .opacity_motion(if col_open { OPEN_FADE } else { CLOSE_FADE });
     if on_session {
@@ -259,13 +260,14 @@ fn region_body<H: PanelsHost + 'static>(
             col()
                 .w_full()
                 .h(split_h)
+                .paint_contained_self()
                 .child(el().w_full().h(1.0).fill(p.border))
                 .child(pane_el.grow(1.0).min_h(0.0))
         };
         body = body.child(sized);
     }
     if panes.len() > 1 {
-        body = body.child(split_handle(host, p, col_h, split_h));
+        body = body.child(split_handle::<H>(col_h, split_h));
     }
 
     if flying { body } else { body.instant_changes() }
@@ -293,33 +295,16 @@ fn visible_side_panes(host: &dyn PanelsHost, reg: &ResolvedRegion) -> &'static [
     }
 }
 
-/// The split's `ResizeHandle` (`direction="vertical" edge="start"`): 8 tall across the lower
-/// pane's top edge, sizing it between `SPLIT_MIN_H` and the column less `SPLIT_MIN_H`.
-fn split_handle<H: PanelsHost + 'static>(host: &H, p: &Pal, col_h: f32, split_h: f32) -> El {
-    resize_pill(p, host.side().split_resize.dragging(), false)
-        .key("side-split-resize")
+/// The split's `ResizeHandle` (`direction="vertical" edge="start"`, `resize-handle.css`,
+/// `opencode#67765`): 8 tall across the lower pane's top edge, sizing it between `SPLIT_MIN_H`
+/// and the column less `SPLIT_MIN_H`.
+fn split_handle<H: PanelsHost + 'static>(col_h: f32, split_h: f32) -> El {
+    el().key("side-split-resize")
         .absolute(0.0, col_h - split_h - 4.0)
         .w_full()
         .h(8.0)
         .cursor(Cursor::ResizeRow)
         .on_drag(move |s: &mut H, d: &mut Drag, tx: &mut Tx| on_split_resize_drag(s, col_h, split_h, d, tx))
-}
-
-/// A `ResizeHandle`'s hit area with its pill centred (4 by 40 across its length): `icon-muted`
-/// after a 200 ms hover, `icon-base` while it drags.
-pub(crate) fn resize_pill(p: &Pal, dragging: bool, horizontal: bool) -> El {
-    let enter = Curve::tween(0.15, Easing::cubic(0.2, 0.8, 0.2, 1.0)).delay(0.2);
-    let exit = Curve::tween(0.11, Easing::cubic(0.4, 0.0, 1.0, 1.0));
-    let (w, h) = if horizontal { (4.0, 40.0) } else { (40.0, 4.0) };
-    el().center()
-        .hover_group()
-        .hover_motion(enter, exit)
-        .child(
-            el().size(w, h)
-                .radius(2.0)
-                .fill(if dragging { p.icon } else { p.icon_muted })
-                .group_opacity(if dragging { 1.0 } else { 0.0 }, 1.0),
-        )
 }
 
 /// Floating top-right toggle button (`SessionReviewToggle` in `screen.tsx:408`), kept outside panel motion.
@@ -392,7 +377,7 @@ fn side_toggle_shell(host: &dyn PanelsHost, p: &Pal, pinned: bool) -> Option<El>
 /// A drag sets the session's chat width, 1:1 with the pointer, between `SESSION_MIN_W` and what
 /// leaves the side region `SIDE_PANE_MIN_W`; the side region takes the rest. A double press
 /// does nothing, as Desktop's handle ignores one.
-pub fn resize_handle<H: PanelsHost + 'static>(host: &H, p: &Pal, zoomed_w: f32) -> Option<El> {
+pub fn resize_handle<H: PanelsHost + 'static>(host: &H, _p: &Pal, zoomed_w: f32) -> Option<El> {
     if host.active_session_id().is_none() || host.settings_open() || !side_open(host) || zoomed_w <= 0.0 {
         return None;
     }
@@ -400,8 +385,7 @@ pub fn resize_handle<H: PanelsHost + 'static>(host: &H, p: &Pal, zoomed_w: f32) 
     let chat = chat_width(host, zoomed_w);
     let max = chat_width_max(host, zoomed_w);
     Some(
-        resize_pill(p, host.side().chat_resize.dragging(), true)
-            .key("side-resize")
+        el().key("side-resize")
             .pin(Some(x), Some(host.panel_chrome().top), None, Some(8.0))
             .w(8.0)
             .cursor(Cursor::ResizeColumn)

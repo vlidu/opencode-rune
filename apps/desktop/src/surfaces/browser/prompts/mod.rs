@@ -118,12 +118,10 @@ pub(super) fn clear_auth_fields(s: &mut App) {
 }
 
 /// Ticks prompt arming/timeout timers, syncs modal `TextEdit` fields, and interrupts DevTools
-/// calls blocked behind an open page dialog (`dialog-machine.ts`).
-pub fn poll(s: &mut App, tx: &mut Tx, now: rune::time::Instant) -> bool {
+/// calls blocked behind an open page dialog (`dialog-machine.ts`). Returns `(changed, next_wake)`
+/// so the caller arms at most one deduplicated wake across all browser timers.
+pub fn poll(s: &mut App, tx: &mut Tx, now: rune::time::Instant) -> (bool, Option<rune::time::Instant>) {
     let (mut changed, wake) = s.workspace_panes.browser.host.tick_prompts(now);
-    if let Some(at) = wake {
-        tx.wake_after(at.saturating_duration_since(now));
-    }
     changed |= super::extensions::poll(s);
     sync_ui(s, tx);
     if !s.workspace_panes.browser.devtools.is_empty() {
@@ -148,15 +146,15 @@ pub fn poll(s: &mut App, tx: &mut Tx, now: rune::time::Instant) -> bool {
                 let msg = format!(
                     "[browser.dialog_interrupted] A JavaScript dialog opened in tab {tab} while the action was running. Answer or dismiss the dialog before continuing."
                 );
-                pending.done.complete(rune_luau::Data::Map(std::collections::BTreeMap::from([(
+                pending.done.complete(rune_psychoscript::Data::Map(std::collections::BTreeMap::from([(
                     "error".to_owned(),
-                    rune_luau::Data::String(msg),
+                    rune_psychoscript::Data::String(msg),
                 )])));
                 changed = true;
             }
         }
     }
-    changed
+    (changed, wake)
 }
 
 /// Syncs prompt/auth `TextEdit` state and keyboard focus when the active tab's dialog or auth

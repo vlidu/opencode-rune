@@ -10,11 +10,12 @@
 //!   Sessions).
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabStrip};
 
 use super::recent_view::{self, GroupBy, RecentStatus, ViewGroup, ViewRow};
-use super::rows::section_title;
+use super::rows::{RECENT_ROW_GAP as ROW_GAP, RECENT_ROW_H as ROW_H, RECENT_TWO_LINE_H as TWO_LINE_H, RecentLine, section_title};
 use super::state::key;
 use super::*;
 use crate::popup::{self, Item, Menu, MenuButton as _};
@@ -26,10 +27,14 @@ use opencode_i18n::t;
 const WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub(crate) const VISIBLE: usize = 30;
 
+
 /// The pinned and recent sessions (`partitionRecentSessions`, `windowRecentSessions`), and
 /// whether Show more has more to show.
 fn partition(s: &App) -> (Vec<&SessionInfo>, Vec<&SessionInfo>, bool) {
     let here = crate::servers::runtime::active(s);
+    if crate::servers::registry::is_hidden(s, here) {
+        return (Vec::new(), Vec::new(), false);
+    }
     let st = &s.project_state.recent;
     let shown = |i: &&SessionInfo| !preferences::hidden(here, &i.id);
     let pinned: Vec<&SessionInfo> = st
@@ -61,32 +66,62 @@ fn window_recent<'a>(s: &App, mut recent: Vec<&'a SessionInfo>) -> (Vec<&'a Sess
     (recent, more)
 }
 
+/// Visible UIDs for `Organize::Recent` in exact top-to-bottom order (Drafts -> Pinned -> Recent),
+/// shared between `recent()` rendering and `App::nav_order()`.
+fn recent_uids_from(here: &opencode_kit::servers::ServerKey, drafts: &[&crate::tabs::Tab], pinned: &[&SessionInfo], recent: &[&SessionInfo]) -> Vec<String> {
+    let mut out = Vec::with_capacity(drafts.len() + pinned.len() + recent.len());
+    out.extend(drafts.iter().map(|t| t.uid()));
+    out.extend(pinned.iter().map(|i| crate::tabs::session_uid(here, &i.id)));
+    out.extend(recent.iter().map(|i| crate::tabs::session_uid(here, &i.id)));
+    out
+}
+
+/// Visible session and draft UIDs for `Organize::Recent` (`App::nav_order()`).
+pub(crate) fn recent_visible_uids(s: &App) -> Vec<String> {
+    let here = crate::servers::runtime::active(s);
+    let drafts = draft_tabs(s);
+    let (pinned, recent, _) = partition(s);
+    recent_uids_from(here, &drafts, &pinned, &recent)
+}
+
 /// The Recent list in `Organize::Recent`.
 pub(crate) fn recent(s: &App, p: &Pal) -> El {
+    let here = crate::servers::runtime::active(s);
     let drafts = draft_tabs(s);
     let (pinned, recent, more) = partition(s);
+    let nav_order = recent_uids_from(here, &drafts, &pinned, &recent);
     let mut list = col().key("recent-content").w_full().pb(4.0);
     if !drafts.is_empty() {
-        list = list.child(drafts_section(s, p, &drafts, false));
+        list = list.child(drafts_section(s, p, &drafts, false, &nav_order));
     }
     if !pinned.is_empty() {
         let ids: Vec<String> = pinned.iter().map(|i| i.id.clone()).collect();
         list = list.child(
             col().key("recent-pinned").role("group").label(t!("sidebar.recent.pinned")).w_full().gap(8.0).pb(10.0)
                 .child(section_title(p, "recent-pinned-title", t!("sidebar.recent.pinned")))
-                .child(strip(s, p, "recent-pinned-tabs", &pinned, Some(ids), false, false)),
+                .child(pinned_strip(s, p, "recent-pinned-tabs", &pinned, ids, &nav_order)),
         );
     }
     if !recent.is_empty() || more {
-        let mut group = col().key("recent-list").role("group").label(t!("sidebar.recent.section.recent")).w_full().gap(8.0).pb(10.0)
-            .child(section_title(p, "recent-list-title", t!("sidebar.recent.section.recent")))
-            .child(strip(s, p, "recent-tabs", &recent, None, false, false));
-        if more {
-            group = group.child(super::rows::ghost_button(p, "recent-more", t!("sidebar.inbox.showMore"), false).on_press_tx(|s: &mut App, tx: &mut Tx| {
-                tx.instant();
-                s.project_state.recent.revealed += VISIBLE;
-            }));
+        let mut lines = Vec::with_capacity(recent.len() + usize::from(more));
+        let size = recent.len();
+        for (i, info) in recent.iter().enumerate() {
+            let uid = crate::tabs::session_uid(here, &info.id);
+            let shortcut = nav_order.iter().position(|u| u == &uid).filter(|&k| k < 9).map(|k| k + 1);
+            lines.push(RecentLine::Session { id: info.id.clone(), pos: i + 1, size, shortcut });
         }
+        if more {
+            lines.push(RecentLine::More);
+        }
+        let group = col()
+            .key("recent-list")
+            .role("group")
+            .label(t!("sidebar.recent.section.recent"))
+            .w_full()
+            .gap(8.0)
+            .pb(10.0)
+            .child(section_title(p, "recent-list-title", t!("sidebar.recent.section.recent")))
+            .child(virtual_list(p, "recent-tabs", here.clone(), lines, false, false, ROW_H + ROW_GAP));
         list = list.child(group);
     }
     if drafts.is_empty() && pinned.is_empty() && recent.is_empty() && !more {
@@ -101,18 +136,33 @@ pub(crate) fn recent(s: &App, p: &Pal) -> El {
 /// so only hovering the heading button brightens the label (`recent-sessions.tsx:1201`, `opencode#66265`).
 pub(crate) static HOVERED_HEADER: opencode_kernel::Slot<Option<String>> = opencode_kernel::Slot::new();
 
-/// Visible session UIDs for Consolidated List (`nav_order()`).
-pub(crate) fn consolidated_visible_uids(s: &App) -> Vec<String> {
+/// Visible UIDs for Consolidated List in exact top-to-bottom order
+/// (Drafts -> PinnedArea -> Recent groups), shared between `recent_consolidated()` and `App::nav_order()`.
+fn consolidated_uids_from(s: &App, drafts: &[&crate::tabs::Tab], groups: &[ViewGroup<&SessionInfo>]) -> Vec<String> {
     let here = crate::servers::runtime::active(s);
     let view = recent_view::current(s);
-    let (groups, _) = consolidated_groups(s);
-    let mut out = Vec::new();
-    for g in &groups {
+    let mut out: Vec<String> = drafts.iter().map(|t| t.uid()).collect();
+    for uid in crate::tabs::pins::visible_uids(s) {
+        if !out.contains(&uid) {
+            out.push(uid);
+        }
+    }
+    for g in groups {
         for ses in shown_rows(s, view, g) {
-            out.push(crate::tabs::session_uid(here, &ses.id));
+            let uid = crate::tabs::session_uid(here, &ses.id);
+            if !out.contains(&uid) {
+                out.push(uid);
+            }
         }
     }
     out
+}
+
+/// Visible session and draft UIDs for Consolidated List (`App::nav_order()`).
+pub(crate) fn consolidated_list_visible_uids(s: &App) -> Vec<String> {
+    let drafts = draft_tabs(s);
+    let (groups, _) = consolidated_groups(s);
+    consolidated_uids_from(s, &drafts, &groups)
 }
 
 fn recent_status(s: &App, here: &opencode_kit::servers::ServerKey, id: &str) -> RecentStatus {
@@ -127,6 +177,9 @@ fn recent_status(s: &App, here: &opencode_kit::servers::ServerKey, id: &str) -> 
 
 fn consolidated_groups(s: &App) -> (Vec<ViewGroup<&SessionInfo>>, bool) {
     let here = crate::servers::runtime::active(s);
+    if crate::servers::registry::is_hidden(s, here) {
+        return (Vec::new(), false);
+    }
     let view = recent_view::current(s);
     let mut all: Vec<&SessionInfo> = s
         .sessions
@@ -153,7 +206,7 @@ fn consolidated_groups(s: &App) -> (Vec<ViewGroup<&SessionInfo>>, bool) {
             }
         }
     }
-    let servers: Vec<(String, String)> = crate::servers::registry::list(s)
+    let servers: Vec<(String, String)> = crate::servers::registry::visible(s)
         .into_iter()
         .map(|e| (e.key().as_str().to_owned(), crate::servers::registry::label(&e.conn)))
         .collect();
@@ -216,44 +269,43 @@ pub(crate) fn recent_consolidated(s: &App, p: &Pal) -> El {
     let drafts = draft_tabs(s);
     let view = recent_view::current(s);
     let (groups, more) = consolidated_groups(s);
-    let pinned_el = super::pinned_area::vertical(s, p, false);
+    let nav_order = consolidated_uids_from(s, &drafts, &groups);
+    let pinned_el = super::pinned_area::vertical_with_nav(s, p, false, &nav_order);
     let has_groups = groups.iter().any(|g| !g.rows.is_empty() || view.empty_groups) || more;
     let hide_avatars = view.group_by == GroupBy::Project;
 
     let mut list = col().key("recent-content").w_full().pb(4.0);
     if !drafts.is_empty() {
-        list = list.child(drafts_section(s, p, &drafts, true));
+        list = list.child(drafts_section(s, p, &drafts, true, &nav_order));
     }
     if let Some(pins) = pinned_el {
         list = list.child(pins);
     }
     if has_groups {
-        let mut stack = col().key("sidebar-recent-groups").w_full().gap(10.0).pb(10.0);
+        let here = crate::servers::runtime::active(s).clone();
+        let mut lines = Vec::new();
         for g in &groups {
             let rows = shown_rows(s, view, g);
             let collapsible = view.group_by != GroupBy::None;
             let collapsed = view.is_collapsed(&g.key);
             let count = (view.metadata && collapsible).then_some(g.rows.len());
             let mark = hidden_group_mark(s, view, g);
-            let mut section = col()
-                .key(format!("recent-group-{}", g.key))
-                .role("group")
-                .label(g.label.clone())
-                .w_full()
-                .gap(8.0)
-                .child(group_header(s, p, &g.key, &g.label, count, collapsible, collapsed, mark));
-            if !rows.is_empty() {
-                section = section.child(strip(s, p, &format!("recent-g-{}", g.key), &rows, None, true, hide_avatars));
+            lines.push(RecentLine::Header {
+                key: g.key.clone(),
+                data: GroupHeader { label: g.label.clone(), count, collapsible, collapsed, mark },
+            });
+            let size = rows.len();
+            for (i, info) in rows.iter().enumerate() {
+                let uid = crate::tabs::session_uid(&here, &info.id);
+                let shortcut = nav_order.iter().position(|u| u == &uid).filter(|&k| k < 9).map(|k| k + 1);
+                lines.push(RecentLine::Session { id: info.id.clone(), pos: i + 1, size, shortcut });
             }
-            stack = stack.child(section);
         }
         if more {
-            stack = stack.child(super::rows::ghost_button(p, "recent-more", t!("sidebar.inbox.showMore"), false).on_press_tx(|s: &mut App, tx: &mut Tx| {
-                tx.instant();
-                s.project_state.recent.revealed += VISIBLE;
-            }));
+            lines.push(RecentLine::More);
         }
-        list = list.child(stack);
+        let est = if view.metadata { TWO_LINE_H + ROW_GAP } else { ROW_H + ROW_GAP };
+        list = list.child(virtual_list(p, "sidebar-recent-groups", here, lines, true, hide_avatars, est).pb(10.0));
     } else if drafts.is_empty() && crate::tabs::pins::state(s).doc.items.is_empty() {
         list = list.child(text(t!("sidebar.recent.empty")).key("recent-empty").font(UI).color(p.faint).px(6.0).py(8.0));
     }
@@ -262,16 +314,8 @@ pub(crate) fn recent_consolidated(s: &App, p: &Pal) -> El {
     col().key("sidebar-recent").w_full().grow(1.0).shrink().min_h(0.0).child(scroll)
 }
 
-fn group_header(
-    s: &App,
-    p: &Pal,
-    group_key: &str,
-    label: &str,
-    count: Option<usize>,
-    collapsible: bool,
-    collapsed: bool,
-    mark: Option<RecentStatus>,
-) -> El {
+fn group_header(s: &App, p: &Pal, group_key: &str, g: &GroupHeader) -> El {
+    let (label, count, collapsible, collapsed, mark) = (g.label.as_str(), g.count, g.collapsible, g.collapsed, g.mark);
     let trigger_key = format!("recent-view-trigger-{group_key}");
     let menu_open = s.popup.open_at(&trigger_key);
     let open_key = trigger_key.clone();
@@ -359,26 +403,109 @@ fn group_header(
     row().key(format!("recent-head-row-{group_key}")).w_full().h(24.0).center_y().hover_group_pointer().child(heading).child(sliders)
 }
 
-/// One section's rows, drawn as side tabs (`TabNavItem`, vertical): `pins` makes them the pinned
-/// list (in `Organize::Recent`), which a drag reorders.
-fn strip(
+struct GroupHeader {
+    label: String,
+    count: Option<usize>,
+    collapsible: bool,
+    collapsed: bool,
+    mark: Option<RecentStatus>,
+}
+
+/// Virtualized session list inside `recent-scroll` (using Rune's native `.virtual_rows`, matching
+/// `inbox.rs`): windows against `recent-scroll` directly using real measured row heights and
+/// scroll anchoring, avoiding nested `TabStrip` scrollers and their viewport-offset band bug.
+fn virtual_list(
+    p: &Pal,
+    list_key: &'static str,
+    here: opencode_kit::servers::ServerKey,
+    lines: Vec<RecentLine<GroupHeader>>,
+    consolidated: bool,
+    hide_avatars: bool,
+    estimate: f32,
+) -> El {
+    let n = lines.len();
+    let version = super::rows::recent_lines_version(&lines);
+    let lines = Rc::new(lines);
+    let (keys, built, pal) = (lines.clone(), lines.clone(), *p);
+    col()
+        .key(list_key)
+        .role("tablist")
+        .label(t!("sidebar.recent.section.recent"))
+        .focus_group()
+        .w_full()
+        .growth(rune::GrowthSpec::default())
+        .virtual_rows(
+            n,
+            estimate,
+            move |_: &App, i| keys[i].key().into(),
+            move |s: &App, i| {
+                let above = super::rows::recent_space_above(&built, i);
+                let child = match &built[i] {
+                    RecentLine::Header { key, data } => group_header(s, &pal, key, data),
+                    RecentLine::Session { id, pos, size, shortcut } => {
+                        session_row(s, &pal, &here, id, *pos, *size, *shortcut, consolidated, hide_avatars)
+                    }
+                    RecentLine::More => super::rows::ghost_button(&pal, "recent-more", t!("sidebar.inbox.showMore"), false).on_press_tx(|s: &mut App, tx: &mut Tx| {
+                        tx.instant();
+                        s.project_state.recent.revealed += VISIBLE;
+                    }),
+                };
+                el().w_full().pt(above).child(child)
+            },
+        )
+        .virtual_rows_version(version)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn session_row(
     s: &App,
     p: &Pal,
-    strip_key: &str,
-    sessions: &[&SessionInfo],
-    pins: Option<Vec<String>>,
+    here: &opencode_kit::servers::ServerKey,
+    id: &str,
+    pos: usize,
+    size: usize,
+    shortcut: Option<usize>,
     consolidated: bool,
     hide_avatars: bool,
 ) -> El {
+    let Some(info) = s.session(id) else {
+        return el().key(format!("t-{id}")).w_full().h(ROW_H);
+    };
+    let target = Target::on(here, id, Spot::Row);
+    let muted = preferences::muted(here, id);
+    let view = recent_view::current(s);
+    let subtitle = (consolidated && !muted)
+        .then(|| recent_view::meta_label(view, recent_status(s, here, id), info.created, s.recent_page.time(info), *s.now_ms))
+        .flatten();
+    let row_data = super::rows::RecentTabRow {
+        info,
+        pos,
+        size,
+        shortcut,
+        active: is_selected_session(s, id),
+        marked: s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target),
+        muted,
+        raw_mark: status(s, id, false),
+        mark: status(s, id, muted),
+        subtitle,
+        editor: crate::session_menu_view::field(s, p, &target, UI_MED),
+        hide_avatar: hide_avatars,
+        show_hints: crate::tab_hints::shown(s),
+    };
+    let (server, menu_id) = (here.clone(), id.to_owned());
+    super::rows::recent_tab_row(s, p, row_data, move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
+        open_menu(s, &server, &menu_id, None, consolidated, press, tx)
+    })
+}
+
+/// Reorderable pinned rows in `Organize::Recent` (`TabStrip` handles drag reorder).
+fn pinned_strip(s: &App, p: &Pal, strip_key: &str, sessions: &[&SessionInfo], pins: Vec<String>, nav_order: &[String]) -> El {
     let here = crate::servers::runtime::active(s).clone();
     let selected = match &*s.route {
         crate::Route::Session { id, server } if *server == here && !s.settings_open() => Some(s.root_of(id).to_owned()),
         _ => None,
     };
-    let pinned = pins.is_some();
     let show_hints = crate::tab_hints::shown(s);
-    let nav_order = s.nav_order();
-    let view = recent_view::current(s);
     let items = sessions.iter().enumerate().map(|(index, info)| {
         let target = Target::on(&here, &info.id, Spot::Row);
         let muted = preferences::muted(&here, &info.id);
@@ -388,18 +515,8 @@ fn strip(
         let mut item = TabItem::new(info.id.as_str(), crate::tabs::tab_title(&info.title))
             .status(status(s, &info.id, muted))
             .closable(false)
-            .marked(s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target));
-        item = if hide_avatars {
-            item.avatar(el().size(16.0, 16.0))
-        } else {
-            item.avatar(crate::icons::tab_badge(s, p, s.project_for_session(info), &info.title, shortcut, show_hints))
-        };
-        if consolidated && !muted {
-            let st = recent_status(s, &here, &info.id);
-            if let Some(meta) = recent_view::meta_label(view, st, info.created, s.recent_page.time(info), *s.now_ms) {
-                item = item.subtitle(meta);
-            }
-        }
+            .marked(s.kernel.slots.get(&crate::session_menu::MENUS).on.as_ref() == Some(&target))
+            .avatar(crate::icons::tab_badge(s, p, s.project_for_session(info), &info.title, shortcut, show_hints));
         if let Some(field) = crate::session_menu_view::field(s, p, &target, UI_MED) {
             item = item.editor(field);
         }
@@ -407,36 +524,32 @@ fn strip(
         item.decorate(move |slot, _| {
             let slot = if muted { super::pins::marked_slot(slot, super::pins::muted_mark(p), raw_mark) } else { slot };
             slot.non_closable_tab::<App>().on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
-                open_menu(s, &server, &id, pinned.then_some((index, count)), consolidated, press, tx)
+                open_menu(s, &server, &id, Some((index, count)), false, press, tx)
             })
         })
     });
-    let mut strip = TabStrip::new(strip_key, TabOrientation::Vertical)
+    let server = here.as_str().to_owned();
+    let strip = TabStrip::new(strip_key, TabOrientation::Vertical)
         .words(crate::view::tab_strip::tab_words())
         .tabs(items)
         .active(selected.as_deref())
         .fill(p.bg_deep)
         .close_icon(&ic::XMARK_SMALL)
         .busy_indicator(|k| session_view::style::tab_busy_glyph(k, 14.0))
-        .label(t!("sidebar.recent.section.recent"))
+        .label(t!("sidebar.recent.pinned"))
         .on_select(|s: &mut App, id, tx| s.open(id, tx))
         .on_hover(|s: &mut App, id, inside, _| {
             if inside {
                 s.prefetch_session(id);
             }
         })
-        .select_on_drag_start(!session_view::style::touch_controls());
-    if let Some(visible) = pins {
-        let server = here.as_str().to_owned();
-        strip = strip
-            .drag_state(&s.gestures.tab_drag, |s: &mut App| &mut s.gestures.tab_drag)
-            .on_reorder(move |s: &mut App, r, _| {
-                let visible: Vec<String> = visible.iter().map(|id| key(&server, id)).collect();
-                s.project_state.recent.reorder(&visible, r.from, r.to);
-            });
-    }
-    let row_h = if consolidated && view.metadata { 48.0 } else { 31.0 };
-    let h = rune::memo::layout_with(&format!("{strip_key}-list"), |r| r[3]).unwrap_or(sessions.len() as f32 * row_h);
+        .select_on_drag_start(!session_view::style::touch_controls())
+        .drag_state(&s.gestures.tab_drag, |s: &mut App| &mut s.gestures.tab_drag)
+        .on_reorder(move |s: &mut App, r, _| {
+            let visible: Vec<String> = pins.iter().map(|id| key(&server, id)).collect();
+            s.project_state.recent.reorder(&visible, r.from, r.to);
+        });
+    let h = rune::memo::layout_with(&format!("{strip_key}-list"), |r| r[3]).unwrap_or(sessions.len() as f32 * (ROW_H + ROW_GAP));
     col().key(format!("{strip_key}-box")).w_full().h(h).child(strip.build(crate::palette::kit(p)))
 }
 
@@ -470,9 +583,12 @@ fn open_menu(
         crate::session_menu::Line::Item(i) if matches!(i.id, "read" | "unread") => Some(Item::new(i.id, i.title)),
         _ => None,
     });
+    let regenerating = s.kernel.slots.get(&crate::session_menu::MENUS).generating(server, id);
+    let subagent = crate::servers::runtime::with_server(s, server, |s| s.session(id).is_some_and(|i| i.parent.is_some())).unwrap_or(false);
     let copy_sub = crate::session_menu::copy::submenu(s, server, id);
     let mut menu = Menu::new(t!("command.category.session"))
-        .item(Item::new("rename", t!("common.rename")));
+        .item(Item::new("rename", t!("common.rename")).enabled(!regenerating))
+        .item(Item::new("regenerate-title", t!("common.regenerateTitle")).enabled(!subagent && !regenerating));
     if consolidated {
         for line in crate::tabs::pins::menu_lines(s, server, id) {
             menu = match line {
@@ -555,7 +671,7 @@ fn draft_tabs(s: &App) -> Vec<&crate::tabs::Tab> {
 }
 
 /// The Drafts group shown above Pinned and Recent while any draft is open or holds content.
-fn drafts_section(s: &App, p: &Pal, drafts: &[&crate::tabs::Tab], consolidated: bool) -> El {
+fn drafts_section(s: &App, p: &Pal, drafts: &[&crate::tabs::Tab], consolidated: bool, nav_order: &[String]) -> El {
     col()
         .key("recent-drafts")
         .role("group")
@@ -564,31 +680,24 @@ fn drafts_section(s: &App, p: &Pal, drafts: &[&crate::tabs::Tab], consolidated: 
         .gap(8.0)
         .pb(10.0)
         .child(section_title(p, "recent-drafts-title", t!("sidebar.inbox.section.drafts")))
-        .child(drafts_strip(s, p, drafts, consolidated))
+        .child(drafts_strip(s, p, drafts, consolidated, nav_order))
 }
 
 /// Vertical side-tab strip for unsent drafts: first non-empty line (or "New session") as title,
 /// pencil/shortcut leading face, hover close button, and right-click Discard draft menu.
-fn drafts_strip(s: &App, p: &Pal, drafts: &[&crate::tabs::Tab], consolidated: bool) -> El {
+fn drafts_strip(s: &App, p: &Pal, drafts: &[&crate::tabs::Tab], consolidated: bool, nav_order: &[String]) -> El {
     let here = crate::servers::runtime::active(s);
     let selected = match &*s.route {
         crate::Route::Draft(id) if !s.settings_open() => Some(id.as_str()),
         _ => None,
     };
     let show_hints = crate::tab_hints::shown(s);
-    let nav_order = s.nav_order();
     let view = recent_view::current(s);
     let items = drafts.iter().map(|tab| {
         let uid = tab.uid();
         let active_tab = selected == Some(uid.as_str());
         let shortcut = nav_order.iter().position(|u| u == &uid).filter(|&i| i < 9).map(|i| i + 1);
-        let words = s.draft_text(&tab.id).unwrap_or_default();
-        let title = words
-            .trim()
-            .lines()
-            .next()
-            .filter(|l| !l.trim().is_empty())
-            .map_or_else(|| t!("command.session.new").to_owned(), |l| l.trim().to_owned());
+        let title = crate::tabs::draft_title(s.draft_text(&tab.id).as_deref());
         let mut item = TabItem::new(uid.clone(), title).closable(true);
         item = match shortcut {
             Some(n) => item.avatar(crate::view::tab_strip::draft_avatar(p, active_tab, n, show_hints)),

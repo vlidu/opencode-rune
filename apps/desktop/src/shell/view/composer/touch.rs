@@ -9,7 +9,16 @@ const LABEL: TextStyle = TextStyle::new(15.0, 530.0).lh(20.0);
 const SYMBOL: TextStyle = TextStyle::new(17.0, 440.0).mono().lh(20.0);
 
 pub(super) fn mounted(s: &App) -> bool {
-    if !session_view::style::touch_controls() || s.settings_open() || s.fixture_run.stage.is_some() { return false; }
+    // Phones and tablets in the web app only (`packages/app/src/composer/editor/editor.tsx:121-124`):
+    // native desktop never mounts the touch composer dock, even over remote desktop or on
+    // touch-capable 2-in-1s and pen displays that report coarse/no-hover pointers.
+    if !cfg!(target_arch = "wasm32")
+        || !session_view::style::touch_controls()
+        || s.settings_open()
+        || s.fixture_run.stage.is_some()
+    {
+        return false;
+    }
     match &*s.route {
         Route::Home | Route::Automations => false,
         Route::Draft(_) => true,
@@ -68,7 +77,10 @@ pub(in crate::shell::view) fn bar(s: &App, p: &Pal) -> Option<El> {
     bar = bar.child(spacer().min_w(0.0));
     if let Some(alt) = alternate {
         bar = bar.child(control(p, "alternate", alt.label()).radius(12.0).px(16.0).fill(p.layer1)
-            .on_press_tx(|s: &mut App, tx| s.submit(true, tx)).child(text(alt.label()).font(LABEL).color(p.text)));
+            .on_press_tx(|s: &mut App, tx| {
+                session_view::composer::record_send_click(s);
+                s.submit(true, tx);
+            }).child(text(alt.label()).font(LABEL).color(p.text)));
     }
     let submit = control(p, "touch-submit", action.label()).radius(12.0).px(16.0).gap(6.0);
     let stop = matches!(action, Delivery::Stop);
@@ -77,7 +89,18 @@ pub(in crate::shell::view) fn bar(s: &App, p: &Pal) -> Option<El> {
     let mark = icon(if stop { &ic::STOP } else if shell { &ic::ARROW_UNDO_DOWN } else { &ic::ARROW_UP }, 16.0).color(ink);
     let submit = if stop { submit.child(mark).child(text(action.label()).font(LABEL).color(ink)) }
         else { submit.child(text(action.label()).font(LABEL).color(ink)).child(mark) };
-    Some(bar.child(if sendable || stop { submit.on_press_tx(session_view::composer::submit_or_stop::<App>) } else { submit.disabled(true) }))
+    Some(bar.child(if sendable || stop {
+        submit.on_press_tx(move |s: &mut App, tx| {
+            if stop {
+                session_view::composer::stop_from_click(s, tx);
+            } else {
+                session_view::composer::record_send_click(s);
+                s.send(tx);
+            }
+        })
+    } else {
+        submit.disabled(true)
+    }))
 }
 
 fn control(p: &Pal, key: &'static str, label: &'static str) -> El {

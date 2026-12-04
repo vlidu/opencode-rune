@@ -9,6 +9,7 @@ impl App {
     /// Opens a session: lands at the bottom on the first frame with nothing animating in. It
     /// leaves Settings, as any page the sidebar opens does.
     pub fn open(&mut self, id: &str, tx: &mut Tx) {
+        crate::shell::view::sidebar::archived::close(self);
         self.close_settings();
         if self.can_reveal_outside()
             && let Some(dir) = self.session(id).map(|s| s.directory.clone())
@@ -18,7 +19,7 @@ impl App {
             let _ = self.pinned_local_root(&dir);
         }
         if self.opening.as_ref().is_some_and(|o| o.id == id) { return; }
-        let held = self.pages.has_pool() && self.route != Route::here(id.to_owned());
+        let held = self.pages.has_pool() && self.route != Route::here(id.to_owned()) && !self.queue.starts.has(id);
         if self.route != Route::here(id.to_owned()) { crate::telemetry::open_begin(id, held); }
         if held {
             self.begin_open(id, tx);
@@ -92,7 +93,9 @@ impl App {
         crate::session_state::opened(self, id, tx);
         // Its own draft is in the composer on the first frame.
         let _ = self.show_draft();
-        let root = self.root_of(id).to_owned();
+        // Use `page_tab::root_of` so a restored subagent route keeps its held root tab before its
+        // `SessionInfo` lands from `Request::Lookup`, rather than spawning a tab for the child id.
+        let root = crate::launch::saved::page_tab::root_of(self, id).to_owned();
         // As in Desktop, you can type straight away, handing focus on from whatever control held it
         // when the session opened (including a titlebar button or side panel via a tab shortcut,
         // `session/composer/focus.tsx` #64418/#64504). A subagent's page waits for a click into its
@@ -138,6 +141,7 @@ impl App {
                     crate::subagents::shells::list(self, &dir);
                     self.prefetch_review_vcs(&dir);
                 }
+                self.ensure_session_worktrees(id, false);
                 crate::subagents::jobs::list(self, id);
             }
             Source::Live { .. } => {}
@@ -150,6 +154,8 @@ impl App {
     /// once for all its windows (`App::apply_shared`).
     pub(crate) fn resync_shared(&mut self) {
         self.refresh_recent();
+        crate::inbox_model::reset_archived(self);
+        self.forget_refreshed_worktrees();
         crate::reconnect::request_active(self, true);
         let Source::Live { requests: Some(r), .. } = &*self.source else { return };
         r.send(Request::Sessions).ok();
@@ -158,16 +164,23 @@ impl App {
         // Requests asked while the stream was down never arrive as events: read again what shows
         // them, as Desktop's store invalidates its syncs on a disconnect.
         self.forget_request_reads();
-        let mut asked: Vec<String> = self
+        let mut asked: Vec<(String, Option<String>)> = self
             .pending
             .iter()
-            .map(|p| p.session().to_owned())
-            .chain(self.requests.iter().map(|(s, _)| s.clone()))
+            .map(|p| {
+                let dir = (p.session() == "global").then(|| p.directory().map(str::to_owned)).flatten();
+                (p.session().to_owned(), dir)
+            })
+            .chain(self.requests.iter().filter(|(s, _)| s != "global").map(|(s, _)| (s.clone(), None)))
             .collect();
         asked.sort();
         asked.dedup();
-        for id in asked {
-            self.read_requests(&id);
+        for (id, dir) in asked {
+            if id == "global" {
+                self.read_global_forms(dir.as_deref());
+            } else {
+                self.read_requests(&id);
+            }
         }
     }
 
@@ -180,11 +193,15 @@ impl App {
         if let Some(dir) = dir {
             crate::subagents::shells::list(self, &dir);
         }
-        if let Route::Session { id, .. } = (*self.route).clone() {
+        if let Route::Session { id, .. } = (*self.route).clone()
+            && !self.queue.starts.has(&id)
+        {
             crate::subagents::jobs::list(self, &id);
         }
         let Source::Live { requests: Some(r), .. } = &*self.source else { return };
-        if let Route::Session { id, .. } = (*self.route).clone() {
+        if let Route::Session { id, .. } = (*self.route).clone()
+            && !self.queue.starts.has(&id)
+        {
             r.send(Request::Inbox(id.clone())).ok();
             self.list_children(&id);
             self.read_open_requests(&id);

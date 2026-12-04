@@ -1,7 +1,7 @@
 //! Scoped session fetch for Home's selected project (`packages/app/src/home/sessions/queries.ts:44-96`,
-//! `projectSessionsQuery`): quiet projects can be missing from the server-wide `/api/session?limit=120`
-//! index, so selecting a project on Home queries each checkout directory directly and merges the
-//! returned root sessions into the Home list.
+//! `projectSessionsQuery`): quiet projects can be missing from the bounded server-wide
+//! `/api/session?parentID=null&archived=false&order=desc&limit=500` index, so selecting a project on
+//! Home queries each checkout directory directly and merges the returned root sessions into the Home list.
 
 use opencode_kit::client::Server;
 use opencode_kit::model::{self, SessionInfo};
@@ -10,7 +10,7 @@ use opencode_search::query::percent_encode;
 use rune::machine::{Attempt, Effects, Seq};
 use rune::{Latest, Waker};
 
-use crate::home_search::HOME_SESSION_LIMIT;
+use crate::home_search::HOME_SESSION_INDEX_LIMIT;
 
 /// Cache key identifying one server + selected project checkout set.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -333,21 +333,7 @@ impl ProjectSessions {
                 Effect::Cancel => self.fetch.cancel(),
                 Effect::Fetch { attempt, directories } => {
                     let Some(server) = server.clone() else { continue };
-                    self.fetch.request(directories, move |dirs| {
-                        let mut out = Vec::new();
-                        let mut any_ok = false;
-                        for dir in dirs {
-                            let path = format!(
-                                "/api/session?directory={}&parentID=null&limit={HOME_SESSION_LIMIT}&order=desc",
-                                percent_encode(&dir),
-                            );
-                            if let Ok(v) = server.get(&path) {
-                                any_ok = true;
-                                out.extend(model::parse_sessions(&v).into_iter().filter(|s| s.parent.is_none() && s.archived.is_none()));
-                            }
-                        }
-                        (attempt, any_ok.then_some(out))
-                    });
+                    self.fetch.request(directories, move |dirs| (attempt, fetch_project_sessions(&server, &dirs)));
                 }
             }
         }
@@ -360,4 +346,43 @@ impl ProjectSessions {
             _ => None,
         }
     }
+}
+
+fn fetch_dir_sessions(server: &Server, dir: &str) -> Option<Vec<SessionInfo>> {
+    // Matches `projectSessionsQuery` (`packages/app/src/home/sessions/queries.ts:69-84`),
+    // plus `archived=false` so archived sessions cannot crowd active ones out of the limit.
+    let path = format!(
+        "/api/session?directory={}&parentID=null&archived=false&limit={HOME_SESSION_INDEX_LIMIT}&order=desc",
+        percent_encode(dir),
+    );
+    server
+        .get(&path)
+        .ok()
+        .map(|v| model::parse_sessions(&v).into_iter().filter(|s| s.parent.is_none() && s.archived.is_none()).collect())
+}
+
+/// Fetches checkout directories concurrently on native (`Promise.allSettled` in
+/// `packages/app/src/home/sessions/queries.ts:58-82`) and sequentially on `wasm32`.
+fn fetch_project_sessions(server: &Server, dirs: &[String]) -> Option<Vec<SessionInfo>> {
+    let mut out = Vec::new();
+    let mut any_ok = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    if dirs.len() > 1 {
+        let results: Vec<Option<Vec<SessionInfo>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = dirs.iter().map(|dir| scope.spawn(move || fetch_dir_sessions(server, dir))).collect();
+            handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        for list in results.into_iter().flatten() {
+            any_ok = true;
+            out.extend(list);
+        }
+        return any_ok.then_some(out);
+    }
+    for dir in dirs {
+        if let Some(list) = fetch_dir_sessions(server, dir) {
+            any_ok = true;
+            out.extend(list);
+        }
+    }
+    any_ok.then_some(out)
 }

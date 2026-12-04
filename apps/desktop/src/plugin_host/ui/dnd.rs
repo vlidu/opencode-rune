@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use rune::{Drag, El, Icon, Key, KeyEvent, Live, Phase, TextStyle, Tx, col, el, icon as rune_icon, row, text};
-use rune_luau::{Data, NodeArgs, Press};
+use rune_psychoscript::{Data, NodeArgs, Press};
 use session_view::palette::Elevate as _;
 
 use crate::App;
@@ -670,6 +670,7 @@ pub(crate) fn overlay(app: &App, p: &Pal) -> Vec<El> {
     let mut ghost = row()
         .key("plugin-dnd-ghost")
         .absolute(0.0, 0.0)
+        .paint_contained_self()
         .live_offset(&rt.ghost_offset)
         .h(26.0)
         .px(8.0)

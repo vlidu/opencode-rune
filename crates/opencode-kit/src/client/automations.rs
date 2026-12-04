@@ -1,6 +1,6 @@
 //! Experimental automation endpoints (`packages/app/src/automations/source.ts`,
 //! `packages/app/e2e/utils/mock-api.ts`):
-//! `GET /api/experimental/automation`, `POST /api/experimental/automation/:id/{pause,resume}`,
+//! `GET /api/experimental/automation`, `POST /api/experimental/automation/:id/{pause,resume,run}`,
 //! `DELETE /api/experimental/automation/:id`, and `GET /api/command?location[directory]=…`.
 
 use super::{Server, encode_component};
@@ -41,16 +41,27 @@ impl Server {
         self.write("POST", &path, None).map(|v| model::parse_automation(&v))
     }
 
+    /// `POST /api/experimental/automation/:id/run` (`experimental.automation.run`): runs an active
+    /// automation once now without moving its schedule.
+    pub fn run_automation(&self, id: &str) -> Result<Option<AutomationInfo>, WireError> {
+        let path = format!("/api/experimental/automation/{}/run", encode_component(id));
+        self.write("POST", &path, None).map(|v| model::parse_automation(&v))
+    }
+
     /// `DELETE /api/experimental/automation/:id` (`experimental.automation.delete`, 204).
     pub fn delete_automation(&self, id: &str) -> Result<(), WireError> {
         let path = format!("/api/experimental/automation/{}", encode_component(id));
         self.write("DELETE", &path, None).map(|_| ())
     }
 
-    /// Whether `GET /api/command?location[directory]=…` lists a command named `name`
-    /// (used by Automations to check whether `/automation` is enabled in `directory`).
+    /// Whether `GET /api/command` (scoped to `directory` when non-empty) lists a command named
+    /// `name` (used by Automations to check whether `/automation` is enabled without booting cold
+    /// project locations when `directory` is empty).
     pub fn has_slash_command(&self, directory: &str, name: &str) -> Result<bool, WireError> {
-        let path = format!("/api/command?location%5Bdirectory%5D={}", encode_component(directory));
+        let path = format!(
+            "/api/command{}",
+            crate::integration::location_query((!directory.is_empty()).then_some(directory))
+        );
         let v = self.get(&path)?;
         let items = v.get("data").and_then(serde_json::Value::as_array).or_else(|| v.as_array());
         Ok(items.is_some_and(|arr| {

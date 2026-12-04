@@ -15,11 +15,12 @@
 //! Thoughts one after another with nothing between read as one thought (anomalyco/opencode#66349),
 //! and while the turn runs the thoughts it ends on read as Thinking until something else shows.
 
+mod labels;
 pub mod codemode;
 mod view;
 
 pub use codemode::{script_output_for_blocks, script_output_for_steps};
-pub use view::{block_row, calls, events as events_row, file_run_head_is_card, group, subagent as subagent_row, thoughts};
+pub use view::{block_row, calls, events as events_row, file_run_head_is_card, group, group_disclosure_key, subagent as subagent_row, thoughts};
 
 use opencode_kit::model::{Assistant, Attachment, Notice, Part, ToolStatus};
 
@@ -56,7 +57,7 @@ pub enum Step<'a> {
     Thought { msg: &'a str, index: usize, body: &'a str, secs: Option<i64>, took_ms: Option<i64>, started: i64 },
     Tool { id: &'a str, name: &'a str, title: &'a str, status: &'a ToolStatus, files: &'a [Attachment], input: &'a serde_json::Value, metadata: &'a serde_json::Value },
     /// A synthetic tool call or script error flattened from a Code Mode `execute` part (`opencode#67341`).
-    Synthetic(Box<codemode::SyntheticTool>),
+    Synthetic(std::rc::Rc<codemode::SyntheticTool>),
     Notice(&'a Notice),
     Text { body: &'a str },
     Change { msg: &'a str, script: &'a str, index: usize, file: &'a serde_json::Value },
@@ -91,7 +92,7 @@ pub enum Calls {
 }
 
 /// Which sub-item inside a transcript entry/part a [`Loc`] names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LocKind {
     Direct,
     Notice,
@@ -102,7 +103,7 @@ pub enum LocKind {
 }
 
 /// Where a group's step comes from so virtual rows reconstruct it without re-folding the turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Loc {
     pub entry: u32,
     pub part: u32,
@@ -131,10 +132,10 @@ impl Loc {
                 Step::Change { msg: &a.id, script: id, index: idx as usize, file: rules::script_change_at(name, status, metadata, idx as usize)? }
             }
             (Part::Tool { id, status, metadata, files, .. }, LocKind::FlattenedCall(idx)) => {
-                Step::Synthetic(Box::new(codemode::resolve_execute_part(id, status, metadata, files, Some(idx), script_diffs)?))
+                Step::Synthetic(codemode::resolve_shared_part(id, status, metadata, files, Some(idx), script_diffs)?)
             }
             (Part::Tool { id, status, metadata, files, .. }, LocKind::FlattenedError) => {
-                Step::Synthetic(Box::new(codemode::resolve_execute_part(id, status, metadata, files, None, script_diffs)?))
+                Step::Synthetic(codemode::resolve_shared_part(id, status, metadata, files, None, script_diffs)?)
             }
             (Part::Tool { id, name, title, status, input, files, metadata }, _) => Step::Tool { id, name, title, status, files, input, metadata },
             _ => return None,
@@ -222,12 +223,12 @@ pub fn live_thinking_shows(detail: &Detail) -> bool {
 /// Whether the turn `messages` end on ends in thoughts: its last part that shows is a thought,
 /// with only empty words, hidden calls or a run's end after it. A read of the last parts, not
 /// a fold of the turn, for the status line each poll asks about (`working::thinking`).
-pub fn ends_in_thought(messages: &[opencode_kit::model::Message]) -> bool {
+pub fn ends_in_thought(messages: &[opencode_kit::model::Message], detail: &Detail) -> bool {
     use opencode_kit::model::{Message, NoticeKind};
     for m in messages.iter().rev() {
         let a = match m {
             Message::Assistant(a) => a,
-            Message::Notice(n) if n.kind == NoticeKind::Idle => continue,
+            Message::Notice(n) if n.kind == NoticeKind::Idle || crate::detail::notice_placement(n, detail) == Placement::Hidden => continue,
             _ => return false,
         };
         for part in a.parts.iter().rev() {
@@ -272,13 +273,20 @@ fn launched(group: &[Step], e: &events::Event) -> bool {
 /// A turn's `entries` as rows, by `detail`. `live`: the last step is still streaming. A block's
 /// `msg` is its entry's index.
 pub fn fold_with<'a>(entries: &[Entry<'a>], live: bool, detail: &Detail) -> Vec<Block<'a>> {
-    fold_with_flags(entries, live, detail, false)
+    fold_with_flags(entries, live, detail, false, false)
 }
 
 /// Like [`fold_with`], gated by `script_diffs` (the server's `full_codemode` flag,
-/// `packages/session-ui/src/timeline/facts.ts:126,223,283`, `opencode#66509`): without it, a
-/// script's file changes neither show nor count.
-pub fn fold_with_flags<'a>(entries: &[Entry<'a>], live: bool, detail: &Detail, script_diffs: bool) -> Vec<Block<'a>> {
+/// `opencode#66509`) and `flatten_code_mode` (`opencode#67515`): with `flatten_code_mode`,
+/// scripts flatten into native rows while `script_diffs` keeps script file diff cards active.
+pub fn fold_with_flags<'a>(
+    entries: &[Entry<'a>],
+    live: bool,
+    detail: &Detail,
+    script_diffs: bool,
+    flatten_code_mode: bool,
+) -> Vec<Block<'a>> {
+    let execute_block = script_diffs && !flatten_code_mode;
     let commentary = commentary(entries, !live);
     let mut out: Vec<Block<'a>> = Vec::new();
     let mut group: Vec<Step<'a>> = Vec::new();
@@ -381,19 +389,25 @@ pub fn fold_with_flags<'a>(entries: &[Entry<'a>], live: bool, detail: &Detail, s
                     // Thinking until the next part arrives, rather than leaving its row for a
                     // moment before that part takes it.
                     if is_last && (completed.is_none() || text.trim().is_empty()) {
-                        // Notices never join a thought (`all_notices`, as a finished one below).
-                        if grouped && all_notices(&group) {
-                            flush(&mut out, &mut group, &mut at, &mut key);
+                        if grouped {
+                            // Grouped (default): the unified status lane (`WordMorph`) rolls
+                            // Working <-> Thinking (+ live heading) in one slot without mounting a
+                            // separate floating Thinking row above Working.
+                            if all_notices(&group) {
+                                flush(&mut out, &mut group, &mut at, &mut key);
+                            }
+                            if group.is_empty() && key.is_none() {
+                                key = Some(format!("c-{}-{n}", a.id));
+                            }
+                            if !text.trim().is_empty() {
+                                fold_in(&mut group, &mut at, &mut key, &|| format!("c-{}-{n}", a.id), step, LocKind::Thought(n as u32));
+                            }
+                            continue;
                         }
-                        // Grouped thinking seeds the activity group's key before it shows, so the
-                        // group a call turns it into is the row the thought stood on.
-                        if grouped && group.is_empty() && key.is_none() {
-                            key = Some(format!("c-{}-{n}", a.id));
-                        }
-                        let (mut steps, kept) = take_tail(&mut out, &mut group, &mut at, &mut key);
+                        let (mut steps, _kept) = take_tail(&mut out, &mut group, &mut at, &mut key);
                         flush(&mut out, &mut group, &mut at, &mut key);
                         steps.push(step);
-                        let key = if grouped { kept.unwrap_or_else(|| thought_row_key(&steps)) } else { thought_row_key(&steps) };
+                        let key = thought_row_key(&steps);
                         out.push(Block::Thought { key, steps, live: true });
                         continue;
                     }
@@ -425,17 +439,17 @@ pub fn fold_with_flags<'a>(entries: &[Entry<'a>], live: bool, detail: &Detail, s
                     }
                 }
                 Part::Tool { id, name, title, status, input, files, metadata } => {
-                    if name == "execute" && let Some(flat_parts) = codemode::flatten_execute_parts(id, status, metadata, files, script_diffs, script_diffs) {
-                        let (calls, errors): (Vec<_>, Vec<_>) = flat_parts.into_iter().partition(|p| !p.id.ends_with(":error"));
+                    if name == "execute" && let Some(flat_parts) = codemode::shared_execute_parts(id, status, metadata, files, script_diffs, execute_block) {
+                        let (calls, errors): (Vec<_>, Vec<_>) = flat_parts.iter().cloned().partition(|p| !p.id.ends_with(":error"));
                         for p in calls {
                             let loc_kind = p.id.rsplit(":call:").next().and_then(|s| s.parse::<u32>().ok()).map_or(LocKind::Direct, LocKind::FlattenedCall);
-                            place_tool(&mut out, &mut group, &mut at, &mut key, detail, (mi, pi), Step::Synthetic(Box::new(p)), loc_kind);
+                            place_tool(&mut out, &mut group, &mut at, &mut key, detail, (mi, pi), Step::Synthetic(p), loc_kind);
                         }
                         if script_diffs {
                             place_changes(&mut out, &mut group, &mut at, &mut key, detail, (mi, pi), (&a.id, id, name, status, metadata));
                         }
                         for p in errors {
-                            place_tool(&mut out, &mut group, &mut at, &mut key, detail, (mi, pi), Step::Synthetic(Box::new(p)), LocKind::FlattenedError);
+                            place_tool(&mut out, &mut group, &mut at, &mut key, detail, (mi, pi), Step::Synthetic(p), LocKind::FlattenedError);
                         }
                         continue;
                     }
@@ -466,14 +480,14 @@ pub fn fold_with_flags<'a>(entries: &[Entry<'a>], live: bool, detail: &Detail, s
             }
         }
     }
-    // While the turn runs, the thoughts it ends on read as Thinking until something else shows,
-    // since the model may think again in its next step (`projection.ts:499-503`, `:525-530`).
-    let (tail, kept) = if live { take_tail(&mut out, &mut group, &mut at, &mut key) } else { (Vec::new(), None) };
+    // When Thinking stands apart (Separate), the trailing thoughts read as a live Thinking row.
+    // When Grouped (default), the unified status lane (`TurnTail`) owns and expands the trailing
+    // thoughts in place, so they never duplicate inside the activity group above it.
+    let live_thinking = live && live_thinking_shows(detail);
+    let (tail, _kept) = if live_thinking { take_tail(&mut out, &mut group, &mut at, &mut key) } else { (Vec::new(), None) };
     flush(&mut out, &mut group, &mut at, &mut key);
-    if !tail.is_empty() {
-        // Grouped, the trailing thoughts keep the group's key: a call that follows joins that
-        // group rather than replacing the row they stand on.
-        let key = if detail.placement(Category::Thinking) == Placement::Grouped { kept.unwrap_or_else(|| thought_row_key(&tail)) } else { thought_row_key(&tail) };
+    if !tail.is_empty() && detail.placement(Category::Thinking) == Placement::Separate {
+        let key = thought_row_key(&tail);
         out.push(Block::Thought { key, steps: tail, live: true });
     }
     out

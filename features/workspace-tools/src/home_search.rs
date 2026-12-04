@@ -10,12 +10,16 @@ use std::collections::HashMap;
 use opencode_kit::client::Server;
 use opencode_kit::model::{self, Project, SessionInfo};
 use opencode_kit::servers::ServerKey;
-use opencode_search::query::{Highlight, cycle};
+use opencode_search::query::{Highlight, cycle, percent_encode};
 use rune::machine::{Attempt, Effects, Seq};
 use rune::{Key, KeyEvent, Latest, TextEdit, Tx, Waker};
 
-/// Home lists at most this many sessions (`HOME_SESSION_LIMIT`, `home/sessions/index.ts`).
+/// Home lists at most this many sessions (`HOME_SESSION_LIMIT`, `packages/app/src/home/sessions/index.ts`).
 pub const HOME_SESSION_LIMIT: usize = 64;
+
+/// Per-directory index limit (`HOME_SESSION_INDEX_LIMIT = HOME_SESSION_LIMIT + SESSION_RECENT_LIMIT`,
+/// `packages/app/src/home/sessions/index.ts:18`, `global-sync/types.ts:46`).
+pub const HOME_SESSION_INDEX_LIMIT: usize = HOME_SESSION_LIMIT + 50;
 
 /// `HOME_SESSION_LOOKUP_TIMEOUT_MS`.
 const LOOKUP_TIMEOUT: f64 = 10.0;
@@ -352,9 +356,14 @@ impl HomeSearch {
     }
 }
 
-/// Desktop's `looksLikeSessionID`: `value.length > 20 && value.startsWith("ses_")`.
+/// Desktop's `looksLikeSessionID` (`packages/util/src/session-mention.ts:23-30`):
+/// `value.length > 20 && value.startsWith("ses_")`, plus a deliberate safety guard beyond
+/// official `parseSessionID` rejecting whitespace and URI path/query/fragment delimiters
+/// (`/`, `?`, `#`).
 pub fn looks_like_session_id(s: &str) -> bool {
-    s.len() > 20 && s.starts_with("ses_")
+    s.len() > 20
+        && s.starts_with("ses_")
+        && !s.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
 }
 
 pub fn focus_home_search(host: &mut dyn HomeSearchHost, tx: &mut Tx) {
@@ -386,7 +395,7 @@ fn home_search_step(host: &mut dyn HomeSearchHost, event: Event<'_>, tx: &mut Tx
             Effect::Lookup { attempt, id } => {
                 let Some(server) = host.live_server() else { continue };
                 host.home_search_mut().lookup.request(id, move |id| {
-                    let found = server.get(&format!("/api/session/{id}")).ok().map(|v| model::parse_session(v.get("data").unwrap_or(&v)));
+                    let found = server.get(&format!("/api/session/{}", percent_encode(&id))).ok().map(|v| model::parse_session(v.get("data").unwrap_or(&v)));
                     // An archived session isn't one Home finds (`lookup`).
                     (attempt, found.filter(|s| s.archived.is_none()))
                 });

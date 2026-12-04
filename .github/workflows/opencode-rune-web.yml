@@ -46,10 +46,6 @@ jobs:
     if: needs.moved.outputs.build == 'true'
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 90
-    env:
-      WASI_SDK_VERSION: "34"
-      # wasi-sdk-34.0-x86_64-linux.tar.gz, as its release lists it.
-      WASI_SDK_SHA256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,23 +59,6 @@ jobs:
         with:
           key: web-wasm32
           save-if: ${{ github.ref == 'refs/heads/dev' }}
-      # Luau's C++ builds for the web with WASI SDK's clang (LLVM and the WASI sysroot in one).
-      - id: wasi-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/wasi-sdk-${{ env.WASI_SDK_VERSION }}.0-x86_64-linux
-          key: wasi-sdk-${{ env.WASI_SDK_VERSION }}-${{ env.WASI_SDK_SHA256 }}
-      - name: WASI SDK
-        if: steps.wasi-cache.outputs.cache-hit != 'true'
-        run: |
-          file="wasi-sdk-${WASI_SDK_VERSION}.0-x86_64-linux.tar.gz"
-          curl -fsSL -o "$RUNNER_TEMP/$file" "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION}/$file"
-          echo "$WASI_SDK_SHA256  $RUNNER_TEMP/$file" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP"
-      - name: WASI SDK path
-        run: |
-          echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk-${WASI_SDK_VERSION}.0-x86_64-linux" >> "$GITHUB_ENV"
-          "$RUNNER_TEMP/wasi-sdk-${WASI_SDK_VERSION}.0-x86_64-linux/bin/clang" --version
       - name: wasm-bindgen version
         id: bindgen
         run: echo "version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')" >> "$GITHUB_OUTPUT"

@@ -27,6 +27,11 @@ pub trait DockHost: ComposerHost {
     fn dock_pending(&self, id: &str) -> Vec<Pending>;
     /// Session `id`'s parent, when it's a subagent.
     fn dock_parent(&self, id: &str) -> Option<String>;
+    /// Display label for session `id` (title, else agent name), shown on the permission dock when
+    /// a subagent raised the request.
+    fn dock_session_label(&self, _id: &str) -> Option<String> {
+        None
+    }
     /// Whether permissions are answered without asking.
     fn dock_auto_accept(&self) -> bool {
         false
@@ -88,6 +93,9 @@ pub fn shown<S: DockHost>(s: &S) -> Option<String> {
 /// A dock (a question or a permission) opened or closed: the surface springs to its new face,
 /// the timeline pinned above it rides its top edge, and the composer gets the keyboard back.
 pub fn morph<S: DockHost>(s: &mut S, tx: &mut Tx) {
+    // Requests arrive in a poll: selecting a curve alone leaves that commit unprompted.
+    // Deliberately morph questions too; session-composer-region.tsx snaps that face only.
+    tx.animated();
     tx.motion_curve(knobs::morph(s.knobs()));
     tx.follow_edge();
     if shown(s).is_none() {

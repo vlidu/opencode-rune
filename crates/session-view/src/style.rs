@@ -15,8 +15,17 @@ use crate::palette::Pal;
 
 pub use opencode_ui::style::*;
 
-/// A thought's Markdown: 13/20 at the body weight (`message-part.css:677-682`).
+/// A thought's Markdown: 13/20 at the body weight (`message-part.css:677-682`), stepping up to
+/// 13.5/21.5 in High-readability mode.
 const THOUGHT: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
+
+fn thought_font() -> TextStyle {
+    if opencode_ui::readability::active() {
+        TextStyle::new(13.5, 430.0).lh(21.5).tracking(0.05).features("'cv05' 1")
+    } else {
+        THOUGHT
+    }
+}
 
 /// Between the thoughts of one row (`timeline-next.css:40-45`: `gap: 12px`).
 const THOUGHT_RUN_GAP: f32 = 12.0;
@@ -53,23 +62,21 @@ pub fn reasoning<S: TimelineHost>(s: &S, p: &Pal, key: &str, parts: &[ThoughtPar
 #[allow(clippy::too_many_arguments)]
 pub fn reasoning_at<S: TimelineHost>(s: &S, p: &Pal, key: &str, parts: &[ThoughtPart], secs: Option<i64>, thinking: bool, open: bool, fade: f32, sticky: f32) -> El {
     let streaming = thinking;
+    // What it shows untouched: Timeline detail's Thinking setting while the model writes one.
+    let default_open = thinking && s.timeline_detail().expanded(crate::detail::Category::Thinking);
+    // Shutting, the thought stays mounted under the row's clip while its height folds away;
+    // `open` stays as the press sees it, so a press mid-fold springs it back (never a snap).
+    let closing = crate::disclosure::is_shutting(s, key);
     // `hideDetails={props.parts.every((part) => !part.text.trim())}` (`thought.tsx:50`).
     let has_details = parts.iter().any(|part| !part.body.trim().is_empty());
-    let title = if streaming { crate::working::shimmer(s, p, opencode_i18n::t!("ui.sessionTurn.status.thinking"), UI, 0.0) } else { text(opencode_i18n::t!("ui.message.thought")).font(UI).color(p.muted) };
+    let title = if streaming { crate::working::shimmer(s, p, opencode_i18n::t!("ui.sessionTurn.status.thinking"), UI) } else { text(opencode_i18n::t!("ui.message.thought")).font(UI).color(p.muted) };
     // While streaming, extract the latest completed thought summary heading from the active
     // thoughts (`message-content.tsx:917`, `reasoningHeading`), shown beside "Thinking" while
     // shut (`streaming && !open`) and kept primed while open or before the first heading arrives.
     let latest_heading = streaming
         .then(|| parts.iter().rev().find_map(|part| crate::working::reasoning_heading(part.body)))
         .flatten();
-    if streaming && (open || latest_heading.is_none()) {
-        let _ = s.working_state().fades.heading.show(
-            key,
-            latest_heading.as_deref().unwrap_or(""),
-            s.clock(),
-            open || s.reduced_motion(),
-        );
-    }
+
     let heading = (!open).then_some(latest_heading).flatten();
     let duration = (!streaming).then_some(secs).flatten().map(|secs| crate::turns::elapsed(secs * 1000));
     let label = match (streaming, heading.as_deref(), duration.as_deref()) {
@@ -110,7 +117,7 @@ pub fn reasoning_at<S: TimelineHost>(s: &S, p: &Pal, key: &str, parts: &[Thought
             .hover_group_focus()
             // The triangle fades in under the pointer or keyboard focus (`collapsible.css:26-29`).
             .hover_motion(HOVER_FADE, HOVER_FADE)
-            .on_press_tx(crate::disclosure::set::<S>(key.to_owned(), open, hold.clone()))
+            .on_press_tx(crate::disclosure::set::<S>(key.to_owned(), default_open, hold.clone()))
             .child(if open || hover_none() { a } else { a.group_opacity(0.0, 1.0) })
     } else {
         trigger.role("group")
@@ -122,38 +129,57 @@ pub fn reasoning_at<S: TimelineHost>(s: &S, p: &Pal, key: &str, parts: &[Thought
     if has_details {
         head = head.fill(p.bg_base);
     }
-    if open && has_details {
+    if (open || closing) && has_details {
         let soft = rune::Shadow { y: 10.0, blur: 20.0, color: p.bg_base, ..Default::default() };
         head = head.sticky_top(sticky).stuck_shadow(soft);
     }
     let mut c = col().w_full().child(head);
-    if open && has_details {
-        let md = |part: &ThoughtPart| {
-            let style = markdown_style(p, p.muted, content_w() - 48.0).body_font(THOUGHT).heading_font(1, THOUGHT).heading_font(2, THOUGHT).heading_font(3, THOUGHT).heading_font(4, THOUGHT);
-            // Finished thoughts skip per-paragraph word reveal; only a live streaming part fades
-            // in newly arriving tokens, while the whole expanded section fades in at once below.
-            let reveal = if part.streaming { fade } else { 0.0 };
-            markdown_styled::<S, (&[Range<usize>], rune_kit::Highlight)>(p, part.body, reveal, part.streaming, style, Vec::new(), Vec::new(), None, &[], None, None)
-        };
-        // One thought is its words; several stand a paragraph apart, an empty one left out unless
-        // the model is writing it (`thought.tsx:73-83`).
-        let body = match parts {
-            [one] => col().key("thought").w_full().child(md(one)),
-            _ => col().key("thought").w_full().gap(THOUGHT_RUN_GAP).children(
-                parts.iter().enumerate().filter(|(_, part)| part.streaming || !part.body.trim().is_empty()).map(|(i, part)| col().key(format!("part-{i}")).w_full().child(md(part))),
-            ),
-        };
-        // Fade the whole expanded thinking section in as a single unit while layout and collapse
-        // still snap under `disclosure::set`'s `tx.instant()`.
-        let fade_in = rune::Transition::asymmetric(rune::Transition::opacity(), rune::Transition::none())
-            .springs(rune::SpringPair::new(crate::disclosure::fold(s.knobs()), rune::Spring::NONE));
-        c = c.child(
-            nested_collapsible(p, NESTED_GAP, body, crate::disclosure::set::<S>(key.to_owned(), true, hold))
-                .transition(fade_in)
-                .enter_in_instant(),
-        );
+    if (open || closing) && has_details {
+        c = c.child(reasoning_body::<S>(p, key, default_open, hold, parts, closing, fade));
     }
     c
+}
+
+/// Expanded reasoning Markdown hung from the interactive nested rail (`ThoughtRow`,
+/// `timeline-next/tools/thought.tsx:73-83`), shared by standalone/grouped `reasoning_at` and the
+/// unified live `Thinking` status lane in `timeline::tail`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reasoning_body<S: TimelineHost>(
+    p: &Pal,
+    key: &str,
+    default_open: bool,
+    hold: String,
+    parts: &[ThoughtPart],
+    closing: bool,
+    fade: f32,
+) -> El {
+    let md = |part: &ThoughtPart| {
+        let style = markdown_style(p, p.muted, content_w() - 48.0).body_font(thought_font()).heading_font(1, THOUGHT).heading_font(2, THOUGHT).heading_font(3, THOUGHT).heading_font(4, THOUGHT);
+        // Finished thoughts skip per-paragraph word reveal; only a live streaming part fades
+        // in newly arriving tokens, while the whole expanded section fades in at once below.
+        let reveal = if part.streaming { fade } else { 0.0 };
+        markdown_styled::<S, (&[Range<usize>], rune_kit::Highlight)>(p, part.body, reveal, part.streaming, style, Vec::new(), Vec::new(), None, &[], None, None)
+    };
+    // One thought is its words; several stand a paragraph apart, an empty one left out unless
+    // the model is writing it (`thought.tsx:73-83`).
+    let body = match parts {
+        [one] => col().key("thought").w_full().child(md(one)),
+        _ => col().key("thought").w_full().gap(THOUGHT_RUN_GAP).children(
+            parts.iter().enumerate().filter(|(_, part)| part.streaming || !part.body.trim().is_empty()).map(|(i, part)| col().key(format!("part-{i}")).w_full().child(md(part))),
+        ),
+    };
+    // The whole expanded thought fades in as one section while its height folds open on the
+    // fold's spring (`disclosure::set`, 0.20 s): a 0.12 s fade lands under the height's edge
+    // rather than trailing it (#1858).
+    let fade_in = rune::Transition::asymmetric(rune::Transition::opacity(), rune::Transition::none())
+        .springs(rune::SpringPair::new(rune::Spring::new(0.12, 0.0), rune::Spring::NONE));
+    let section = nested_collapsible(p, NESTED_GAP, body, crate::disclosure::collapse::<S>(key.to_owned(), default_open, hold));
+    // Opening fades the whole section in as it folds open; shutting skips the fade, so nothing
+    // replays it. The section keeps one wrapper open and closing alike: only its height
+    // drops on the press frame (its words stay painted under the row's clip), never its
+    // place in the tree, which would remount it mid-shut.
+    let section = if closing { section } else { section.transition(fade_in).enter_in_instant() };
+    crate::disclosure::body_slot(section, closing)
 }
 
 /// Per-markdown code-block wrapping state (`Settings › Timeline › Wrap code blocks` plus any
@@ -240,6 +266,20 @@ pub fn markdown_styled_wrap<S: TimelineHost, H: rune_kit::markdown::HighlightIte
         .wrap_anywhere(true)
         .wrap_code(wrap_default)
         .diagram_frame(move |card, d| crate::diagram::frame::<S>(&pal, card, d, &full))
+        .diagram_frame_key((pal.theme, pal.generation, pal.dark, pal.forced, pal.readable, opencode_ui::readability::stamp(), opencode_i18n::locale().id(), crate::diagram::shown_id()))
+        .code_frame_key((
+            pal.theme,
+            pal.generation,
+            pal.dark,
+            pal.forced,
+            pal.readable,
+            opencode_ui::readability::stamp(),
+            opencode_i18n::locale().id(),
+            &copied,
+            wrap_default,
+            &wrap_scope,
+            crate::scroller::device_scale().to_bits(),
+        ))
         .code_frame(move |card, c| code_card::<S>(&pal, card, c, &copied, wrap_default, &wrap_scope))
         .on_link_tx(move |s: &mut S, url: &str, tx: &mut Tx| match session_of_link(url) {
             // A session's chip is the app's own address: a middle click opens nothing (Desktop's
@@ -267,7 +307,14 @@ pub fn markdown_styled_wrap<S: TimelineHost, H: rune_kit::markdown::HighlightIte
         });
     if let Some(overrides) = code_wrap.overrides {
         let scope = code_wrap.scope;
-        md = md.code_wrap(move |index, _| overrides.get(&format!("{scope}:{index}")).copied().unwrap_or(wrap_default));
+        let mut scoped: Vec<(&str, bool)> = overrides
+            .iter()
+            .filter_map(|(k, &v)| k.strip_prefix(&*scope).filter(|r| r.starts_with(':')).map(|r| (r, v)))
+            .collect();
+        scoped.sort_unstable_by_key(|(k, _)| *k);
+        md = md
+            .code_wrap_key((wrap_default, &scoped))
+            .code_wrap(move |index, _| overrides.get(&format!("{scope}:{index}")).copied().unwrap_or(wrap_default));
     }
     if has_session_refs {
         md = md.link_style(move |url| crate::session_chips::look(&pal, url));

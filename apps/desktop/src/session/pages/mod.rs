@@ -432,6 +432,7 @@ impl crate::App {
     }
 
     pub(crate) fn reload_session(&self, id: &str) {
+        if self.queue.starts.has(id) { return; }
         let crate::Source::Live { requests: Some(r), .. } = &*self.source else { return };
         match &self.pages.pool {
             Some(pages) => pages.request(self.page_key(id), true),
@@ -456,6 +457,7 @@ impl crate::App {
     /// Reads session `id`'s newest page on the speculative lane, as launch warms the newest
     /// sessions: no one is near it, so nothing else starts for it.
     pub fn prefetch_page(&self, id: &str) {
+        if self.queue.starts.has(id) { return; }
         if let Some(pages) = &self.pages.pool { pages.request(self.page_key(id), false); }
     }
 
@@ -475,6 +477,7 @@ impl crate::App {
     }
 
     pub fn open_page(&mut self, id: &str, tx: &mut rune::Tx) {
+        if self.queue.starts.has(id) { return; }
         let Some(pages) = &self.pages.pool else { return };
         let ready = pages.peek(id);
         pages.request(self.page_key(id), true);
@@ -498,12 +501,16 @@ impl crate::App {
         if self.queue.starts.has(&page.key.id) {
             self.promote_start(&page.key.id, None, tx);
         }
+        crate::session_state::known(self, &page.key.id, tx);
         self.composer_ext.attach.adopt(&page.images);
         let id = &page.key.id;
         let stale = self.page_key(id).updated > page.key.updated;
         let added = page.messages.iter().filter(|m| !self.transcripts.get(id).is_some_and(|t| t.messages.iter().any(|old| old.id() == m.id()))).count();
         let first = !self.transcripts.contains_key(id);
-        let t = self.transcripts.entry(id.clone()).or_insert_with(|| model::Transcript { session: id.clone(), messages: vec![] });
+        if first {
+            self.transcripts.insert(id.clone(), model::Transcript { session: id.clone(), messages: vec![] });
+        }
+        let Some(t) = self.transcript_edits.get_mut(&mut self.transcripts, id) else { return };
         let mut messages = page.messages.clone();
         // Memory and older history must never rewind a live delta or local echo.
         if page.history || stale { messages.retain(|m| !t.messages.iter().any(|old| old.id() == m.id())); }
@@ -519,7 +526,7 @@ impl crate::App {
         {
             self.pages.gaps.insert(id.clone(), last.id().to_owned());
         }
-        if page.history {
+        let dirty = if page.history {
             match self.pages.gaps.get(id.as_str()).cloned() {
                 Some(island) => {
                     // Under the island what's newer than its last message, in the page's order;
@@ -540,12 +547,14 @@ impl crate::App {
                     t.messages = messages;
                 }
             }
+            0
         } else {
             match self.kernel.slots.get_mut(&crate::events::STREAM_GAPS).0.get_mut(id.as_str()) {
-                Some(gapped) => t.merge_caught(messages, gapped),
-                None => t.merge(messages),
+                Some(gapped) => { t.merge_caught(messages, gapped); 0 }
+                None => t.merge_from(messages),
             }
-        }
+        };
+        self.transcript_edits.touched(dirty);
         self.settle_inbox(id, &delivered);
         if cold { self.launch.cold_transcript = None; }
         // A timeline read up from its end (a place kept from the last run) isn't carried to it.
@@ -622,7 +631,11 @@ impl crate::App {
                 Ok(page) if self.route == crate::Route::here(page.key.id.clone()) || self.opening.as_ref().is_some_and(|o| o.id == page.key.id) || (page.history && self.transcripts.contains_key(&page.key.id)) => { self.show_page(&page, tx); changed = true; }
                 Err((key, bridge::ReadOf::Newest, error)) if self.opening.as_ref().is_some_and(|o| o.id == key.id) && error.status() == Some(404) => {
                     *self.opening = None;
-                    changed |= crate::session_state::missing(self, &key.id, tx);
+                    if self.queue.starts.has(&key.id) {
+                        changed = true;
+                    } else {
+                        changed |= crate::session_state::missing(self, &key.id, tx);
+                    }
                 }
                 Err((key, bridge::ReadOf::Newest, error)) if self.opening.as_ref().is_some_and(|o| o.id == key.id) => {
                     *self.diag.status = error.to_string();
@@ -638,7 +651,9 @@ impl crate::App {
                     changed = true;
                 }
                 Err((key, bridge::ReadOf::Newest, error)) if self.route == crate::Route::here(key.id.clone()) && error.status() == Some(404) => {
-                    changed |= crate::session_state::missing(self, &key.id, tx);
+                    if !self.queue.starts.has(&key.id) {
+                        changed |= crate::session_state::missing(self, &key.id, tx);
+                    }
                 }
                 Err((key, bridge::ReadOf::Newest, error)) if self.route == crate::Route::here(key.id.clone()) => {
                     self.pages.bridges.remove(&key.id);

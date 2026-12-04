@@ -8,7 +8,7 @@ pub use opencode_kit::mention::{
     session_of_link, session_of_raw_link, session_raw_link, short_session_id,
 };
 use opencode_kit::model::{FileComment, PromptComment, Quote};
-use rune::{Color, El, Icon, PillStyle, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, El, Icon, LinkPaint, PillStyle, Span, TextStyle, Tx, col, el, icon, row, text};
 
 use crate::TimelineHost;
 use crate::focus::FocusExt as _;
@@ -108,24 +108,48 @@ pub fn session_tip(id: &str, title: Option<&str>) -> String {
     }
 }
 
-pub type BubbleBadges = (String, Vec<(Range<usize>, PillStyle)>, Vec<rune::Link>, Vec<Range<usize>>);
+pub type BubbleBadges = (
+    String,
+    Vec<(Range<usize>, PillStyle)>,
+    Vec<Span>,
+    Vec<rune::Link>,
+    Vec<Range<usize>>,
+);
 
-/// Message `id`'s bubble text and its mention badges: pills styled by kind, a session's with
-/// its icon, and a link per session badge (opening it when the host can). A badge keeps its own
-/// order in the line around it: a file's or folder's reads left to right as a path does, any
-/// other's the way its own name does.
-pub fn bubble_badges<S: TimelineHost>(s: &S, p: &Pal, id: &str, body: &str) -> BubbleBadges {
+/// Message `id`'s bubble text, mention badges, and linkified plain URLs: pills styled by kind (a
+/// session's with its icon), 40%-opacity underline spans for plain http(s) URLs outside mention
+/// badges, pressable links in text order (session badges when the host can open them, plus plain
+/// URLs matching `packages/session-ui/src/message/message-content.tsx` `CurrentHighlightedText`
+/// and `packages/session-ui/src/components/message-part.css:195-213`), and LTR path ranges.
+pub fn bubble_badges<S: TimelineHost>(s: &S, p: &Pal, id: &str, body: &str, ink: Color) -> BubbleBadges {
     let title = |sid: &str| s.session_ref(sid).map(|r| r.title).filter(|t| !t.trim().is_empty()).or_else(|| s.session_title(sid));
     let (text, marks) = bubble_marks(body, &mention::user_mentions(id), title);
-    let links = marks
+    let mut links: Vec<(usize, rune::Link)> = marks
         .iter()
         .filter(|_| s.can_open_session())
         .filter_map(|m| {
             let sid = m.session.as_deref()?;
             let link = rune::Link::new(m.range.clone(), session_link(sid)).role("button").help(session_tip(sid, m.title.as_deref()));
-            Some(link)
+            Some((m.range.start, link))
         })
         .collect();
+    let mut spans = Vec::new();
+    for r in crate::tools::plain::urls(&text) {
+        if marks.iter().any(|m| m.range.start < r.end && r.start < m.range.end) {
+            continue;
+        }
+        let url = &text[r.clone()];
+        let tip = S::reply_link_help(url).unwrap_or_else(|| url.to_owned());
+        spans.push(Span::new(r.start, r.end).underline(ink.alpha(0.4)));
+        links.push((
+            r.start,
+            rune::Link::new(r.clone(), url)
+                .hover(LinkPaint::new().underline(ink))
+                .help(tip),
+        ));
+    }
+    links.sort_by_key(|(start, _)| *start);
+    let links = links.into_iter().map(|(_, link)| link).collect();
     let paths = marks.iter().filter(|m| matches!(m.kind, MentionKind::File | MentionKind::Directory)).map(|m| m.range.clone()).collect();
     let pills = marks
         .into_iter()
@@ -134,7 +158,7 @@ pub fn bubble_badges<S: TimelineHost>(s: &S, p: &Pal, id: &str, body: &str) -> B
             (m.range, if m.session.is_some() { style.icon(&SESSION) } else { style })
         })
         .collect();
-    (text, pills, links, paths)
+    (text, pills, spans, links, paths)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -170,19 +194,28 @@ pub fn comment_card(p: &Pal, c: &PromptComment, hint: bool, active: bool, wide: 
     }
 }
 
+/// A note's two-line card (`packages/session-ui/src/message/comment-card.tsx:57-88,140-147`,
+/// `opencode#67505`): when commented, shows the comment over the note's `title` (selector) or
+/// `label`; when uncommented, shows `title` (selector) or `label` over `subtitle` or `label`.
 fn note_card(p: &Pal, n: &opencode_kit::model::NoteComment, active: bool, wide: bool) -> El {
     let comment = n.comment.trim();
-    let heading = if comment.is_empty() { one_line(&n.label) } else { one_line(comment) };
-    let sub_label = if comment.is_empty() {
-        n.subtitle.as_deref().unwrap_or(&n.label)
+    let title_trimmed = n.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let subtitle_trimmed = n.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let heading_raw = if comment.is_empty() {
+        title_trimmed.unwrap_or(&n.label)
     } else {
-        &n.label
+        comment
+    };
+    let detail = if comment.is_empty() {
+        subtitle_trimmed.unwrap_or(&n.label)
+    } else {
+        title_trimmed.unwrap_or(&n.label)
     };
     let glyph = match n.icon.as_deref() {
         Some("select-element") => &rune_theme_opencode::icons::SELECT_ELEMENT,
         _ => &rune_theme_opencode::icons::GLOBE,
     };
-    let title = text(heading).key("title").font(CARD_TITLE).color(p.text).truncate().w_full();
+    let title = text(one_line(heading_raw)).key("title").font(CARD_TITLE).color(p.text).truncate().w_full();
     let subtitle = row()
         .key("subtitle")
         .w_full()
@@ -191,7 +224,7 @@ fn note_card(p: &Pal, n: &opencode_kit::model::NoteComment, active: bool, wide: 
         .center_y()
         .min_w(0.0)
         .child(icon(glyph, 12.0).color(p.muted))
-        .child(text(sub_label.to_owned()).font(CARD_SUBTITLE).color(p.muted).truncate());
+        .child(text(detail.to_owned()).font(CARD_SUBTITLE).color(p.muted).dir(rune::Direction::Ltr).truncate());
     let c = col()
         .key("card")
         .padding(8.0)
@@ -202,10 +235,10 @@ fn note_card(p: &Pal, n: &opencode_kit::model::NoteComment, active: bool, wide: 
         .child(title)
         .child(subtitle);
     let c = if wide { c.w_full() } else { c.w(160.0) };
-    let tip = if comment.is_empty() {
-        n.title.clone().unwrap_or_else(|| n.label.clone())
+    let tip = if !detail.is_empty() && detail != heading_raw {
+        format!("{heading_raw}\n{detail}")
     } else {
-        comment.to_owned()
+        heading_raw.to_owned()
     };
     c.help(tip).help_above()
 }

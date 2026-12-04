@@ -50,6 +50,7 @@ pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Tr
         session_view::style::touch_controls(),
         crate::icons::finish(s),
         opencode_kit::model::project_sandboxes_version(),
+        s.kernel.slots.version(&crate::new_worktree::NEW_WORKTREE),
         crate::servers::version(),
         info.map(|i| {
             let dir = s.queue.starts.directory(&i.id).unwrap_or(&i.directory);
@@ -74,7 +75,7 @@ pub(crate) fn header_in(s: &App, p: &Pal, info: Option<&SessionInfo>, _t: Option
     let project = info.and_then(|i| s.project_for_session_in(i, dir.unwrap_or(&i.directory)));
     let proj = dir.map(|d| super::project_or_dir(project, d)).unwrap_or_default();
     let trail = info.map(|i| ancestors(s, i)).unwrap_or_default();
-    let worktree = info.filter(|i| i.parent.is_none()).and_then(|_| dir).and_then(|d| super::location::worktree_name(project, d));
+    let worktree = info.filter(|i| i.parent.is_none()).and(dir).and_then(|d| super::location::worktree_name(s, project, d));
     let fit = fit(s, info, &proj, worktree.as_deref(), scope);
     let compact = fit.compact();
 
@@ -254,7 +255,7 @@ fn header_title(s: &App, p: &Pal, info: &SessionInfo) -> Vec<El> {
                 })
                 // While the server generates a new title the present one shimmers (`message-timeline.tsx:702-704`).
                 .child(if s.kernel.slots.get(&crate::session_menu::MENUS).generating(crate::servers::runtime::active(s), &info.id) {
-                    session_view::working::shimmer(s, p, &title_of(info), CRUMB, 0.0).key("title-generating")
+                    session_view::working::shimmer(s, p, &title_of(info), CRUMB).key("title-generating")
                 } else {
                     crate::title_change::title(&s.diag.knobs, &format!("title-{}", info.id), title_of(info), CRUMB, p.text)
                 });

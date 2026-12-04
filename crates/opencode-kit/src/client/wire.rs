@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 use super::Prompt;
-use crate::model::{self, Delivery, Message, Pending, SessionInfo};
+use crate::model::{self, Delivery, Message, ModelRef, Pending, SessionInfo};
 use crate::wire_error::WireError;
 
 /// Outcome of `GET /api/experimental/flag` (`packages/client/src/solid/data.ts:244-252`).
@@ -57,6 +57,7 @@ pub enum Incoming {
     /// delayed snapshot never drops a request that arrived over SSE while the GET was in flight.
     Pending {
         session: String,
+        directory: Option<String>,
         epoch: u64,
         permissions: Result<Vec<Pending>, WireError>,
         forms: Result<Vec<Pending>, WireError>,
@@ -136,7 +137,7 @@ pub enum Request {
     /// [`Request::Info`] for a session named in a message, which may not exist: replied as
     /// `Incoming::Info`, or `Incoming::LookupMissing` when the server can't give it.
     Lookup(String),
-    Pending { session: String, epoch: u64 },
+    Pending { session: String, directory: Option<String>, epoch: u64 },
     /// A session's undelivered items (`Incoming::Inbox`).
     Inbox(String),
     /// Which sessions are running (`/api/session/active`).
@@ -158,8 +159,8 @@ pub enum Write {
     /// follows (also for `Form` and
     /// `CancelForm`, with the form's id); a failure reports `Incoming::Status`.
     Permission { session: String, request: String, decision: String },
-    Form { session: String, form: String, answer: Value },
-    CancelForm { session: String, form: String },
+    Form { session: String, form: String, answer: Value, directory: Option<String> },
+    CancelForm { session: String, form: String, directory: Option<String> },
     /// Stop: interrupts the session's run, which goes on with the steers waiting
     /// (`Server::stop`). `Incoming::InterruptAcknowledged` follows.
     Interrupt(String),
@@ -196,8 +197,11 @@ pub enum Write {
     /// Moves the session's blocking shells and subagents to the background (`POST …/background`).
     /// `quiet` drops a failure rather than reporting it, as a steer's move does.
     Background { session: String, quiet: bool },
-    /// Summarizes the session to shrink its context (`POST …/compact`, Desktop's Compact session).
-    Compact(String),
+    /// Summarizes the session to shrink its context (`POST …/compact`, Desktop's Compact session;
+    /// `packages/app/src/session/commands/use-session-commands.tsx:256-261`,
+    /// `packages/client/src/solid/data.ts:1948-1972`): switches to the selected composer `model`
+    /// first when present, then submits `{ "id": id }`.
+    Compact { session: String, id: String, model: Option<ModelRef> },
     /// Rebuilds every location from its config (`POST /api/location/reload`, Desktop's `/reload`).
     Reload,
     /// Resolves `directory` (`/api/location`, registering its project on the server), reloads
@@ -235,10 +239,35 @@ pub enum Write {
     StartInNewWorktree { session: String, project: String, from: String, branch: Option<String>, prompt: Prompt },
 }
 
+/// Ordering lane for a [`Write`] (`worker.rs`):
+/// - `Session(id)`: ordered per-session mutations (prompts, shells, creates, reverts, forks, inbox,
+///   metadata), keeping shells and prompts in Enter-press order (`packages/app/src/composer/submit.ts`).
+/// - `Control(id)`: urgent control replies (`Interrupt`, `Background`, `Permission`, `Form`,
+///   `CancelForm`) that must never queue behind long-running shell/command executions.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum WriteLane {
+    Session(Option<String>),
+    Control(String),
+}
+
 impl Write {
     /// The ordering lane, including writes held for durable storage or tracked by a caller.
     /// Session-less operations keep their own serial lane.
-    pub(super) fn session(&self) -> Option<&str> {
+    pub(super) fn lane(&self) -> WriteLane {
+        match self {
+            Self::Interrupt(session)
+            | Self::Background { session, .. }
+            | Self::Permission { session, .. }
+            | Self::Form { session, .. }
+            | Self::CancelForm { session, .. } => WriteLane::Control(session.clone()),
+            Self::Tracked { write, .. } => write.lane(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Gated { write, .. } => write.lane(),
+            _ => WriteLane::Session(self.session().map(str::to_owned)),
+        }
+    }
+
+    fn session(&self) -> Option<&str> {
         match self {
             Self::Prompt { session, .. } | Self::Permission { session, .. }
             | Self::Form { session, .. } | Self::CancelForm { session, .. }
@@ -247,11 +276,12 @@ impl Write {
             | Self::Deliver { session, .. } | Self::Shell { session, .. }
             | Self::Rename { session, .. } | Self::View { session, .. }
             | Self::Metadata { session, .. } | Self::Background { session, .. }
+            | Self::Compact { session, .. }
             | Self::RevertStage { session, .. } | Self::SendFromRevert { session, .. }
             | Self::TakeBack { session, .. }
             | Self::Fork { session, .. } | Self::StartInNewWorktree { session, .. }
             | Self::Interrupt(session) | Self::Delete(session) | Self::Archive(session)
-            | Self::Unarchive(session) | Self::Compact(session) | Self::RevertClear(session)
+            | Self::Unarchive(session) | Self::RevertClear(session)
             | Self::RevertCommit(session) => Some(session),
             Self::Tracked { write, .. } => write.session(),
             #[cfg(not(target_arch = "wasm32"))]

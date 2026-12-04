@@ -20,7 +20,7 @@ pub fn popover_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         app.workspace_panes.browser.site_detailed = false;
         for i in 0..app.plugins.list.len() {
             if app.plugins.list[i].half.is_builtin("browser") {
-                let _ = runtime::lifecycle::fire_named(app, i, "Browser.SiteBack", rune_luau::Data::Nil);
+                let _ = runtime::lifecycle::fire_named(app, i, "Browser.SiteBack", rune_psychoscript::Data::Nil);
             }
         }
         tx.instant();
@@ -34,10 +34,10 @@ pub fn popover_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// `site`: chosen already when `choose` (a tab of the person's), and `tab` loads again once cookies
 /// came in (official `panel.tsx:603-618`).
 pub fn browser_import_site(app: &mut App, site: Option<String>, choose: bool, tab: u64, tx: &mut Tx) {
-    let payload = rune_luau::Data::Map(std::collections::BTreeMap::from([
-        ("site".to_owned(), site.map_or(rune_luau::Data::Nil, rune_luau::Data::String)),
-        ("choose".to_owned(), rune_luau::Data::Bool(choose)),
-        ("tab".to_owned(), rune_luau::Data::String(tab.to_string())),
+    let payload = rune_psychoscript::Data::Map(std::collections::BTreeMap::from([
+        ("site".to_owned(), site.map_or(rune_psychoscript::Data::Nil, rune_psychoscript::Data::String)),
+        ("choose".to_owned(), rune_psychoscript::Data::Bool(choose)),
+        ("tab".to_owned(), rune_psychoscript::Data::String(tab.to_string())),
     ]));
     let mut fired = false;
     for i in 0..app.plugins.list.len() {
@@ -71,7 +71,7 @@ pub fn workspace_removed(server: &str, directory: &str) {
     if !directory.is_empty() { services::app_meta::push_workspace_removed(server.to_owned(), directory.to_owned()); bump(); }
 }
 
-/// Kernel feature registration for the Luau plugin host's overlays and idle memory/dormancy rest hook.
+/// Kernel feature registration for the PsychoScript (JS) plugin host's overlays and idle memory/dormancy rest hook.
 pub struct PluginHostFeature;
 
 impl opencode_kernel::Feature<App> for PluginHostFeature {
@@ -87,6 +87,11 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
         builder.register_slot(&services::ui::LAYOUT_SCROLL);
         builder.register_slot(&crate::popup::context::MESSAGE_MENU_SNAPSHOT);
         builder.register_slot(&ui::prompt_dialog::PROMPT_DIALOG);
+        builder.register_slot(&ui::inspector::PLUGIN_INSPECTOR);
+        builder.add_setup("plugin_host.inspector", ui::inspector::on_setup);
+        builder
+            .schedule(crate::tick::stage::REACT_PANELS, "plugin_host.inspector.poll", ui::inspector::poll)
+            .after("panels.poll");
         builder.register_slot(&services::app_meta::WINDOW_VISIBILITY);
         builder.register_slot(&runtime::lifecycle::WINDOW_DISPOSE);
         builder.register_slot(&services::timeline::TIMELINE_NAV);
@@ -146,12 +151,22 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
                 .above(crate::mcp::SIGN_IN_OVERLAY_ID),
         );
         builder.register_overlay(
+            opencode_kernel::OverlayRegistration::<App>::new(ui::inspector::OVERLAY_ID)
+                .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
+                    let p = crate::palette::pal(s.dark(cx));
+                    ui::inspector::view(s, p, cx)
+                })
+                .above("dialog.move_recovery")
+                .with_key(ui::inspector::key)
+                .with_dismiss(ui::inspector::dismiss),
+        );
+        builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("plugin.dialog")
                 .with_render(crate::overlays::layer::ELEVATED_DIALOG, |s, cx| {
                     let p = crate::palette::pal(s.dark(cx));
                     dialog_view_in(s, p, cx, opencode_plugin_spec::DialogLayer::Elevated)
                 })
-                .above("dialog.move_recovery")
+                .above(ui::inspector::OVERLAY_ID)
                 .with_key(dialog_key)
                 .after_key(ui::prompt_dialog::OVERLAY_ID)
                 .with_dismiss(requests::dismiss_dialog),

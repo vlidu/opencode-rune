@@ -1,5 +1,5 @@
 //! Settings › Experimental (`settings/experimental/experimental.tsx`): Organize vertical sidebar,
-//! New question UI and Smooth timeline; then the host's Developer section (Rewind).
+//! New question UI, Smooth timeline and Rune's own Snooze tabs; then the host's Developer section (Rewind).
 
 use opencode_i18n::t;
 use opencode_ui::popup::PopupHost;
@@ -26,6 +26,39 @@ fn toggle_smooth_timeline(s: &mut dyn SettingsHost) {
     change_settings(s, |x| x.smooth_timeline = Some(!x.smooth_timeline()));
 }
 
+fn toggle_readability(s: &mut dyn SettingsHost) {
+    change_settings(s, |x| x.readability = Some(!x.readability()));
+}
+
+fn toggle_snooze_tabs(s: &mut dyn SettingsHost) {
+    change_settings(s, |x| x.snooze_tabs = Some(!x.snooze_tabs()));
+}
+
+fn toggle_new_code_mode_timeline(s: &mut dyn SettingsHost) {
+    change_settings(s, |x| x.new_code_mode_timeline = Some(!x.new_code_mode_timeline()));
+}
+
+fn toggle_new_navigation(s: &mut dyn SettingsHost, tx: &mut Tx) {
+    let enable = !s.settings().new_navigation.enabled;
+    if enable && !s.settings().new_navigation.seeded {
+        s.migrate_new_navigation();
+    }
+    change_settings(s, |x| {
+        if enable && !x.new_navigation.seeded {
+            x.new_navigation = crate::new_navigation::seed(
+                x.tab_layout,
+                x.sidebar_organize,
+                x.navigation,
+                x.tab_grouping,
+                &x.new_navigation,
+            );
+        } else {
+            x.new_navigation.enabled = enable;
+        }
+    });
+    s.sync_tab_layout(tx);
+}
+
 fn pick_organize(s: &mut dyn SettingsHost, id: &str, tx: &mut Tx) {
     change_settings(s, |x| x.sidebar_organize = Organize::parse(Some(id)));
     s.sync_tab_layout(tx);
@@ -33,7 +66,23 @@ fn pick_organize(s: &mut dyn SettingsHost, id: &str, tx: &mut Tx) {
 
 pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     let st = s.settings();
-    let mut rows = vec![
+    let new_nav_on = st.new_navigation_enabled();
+    let mut rows = Vec::new();
+    if crate::new_navigation::available() {
+        rows.push((
+            "settings-new-navigation",
+            setting(
+                p,
+                "settings-new-navigation",
+                t!("navigation.experiment.title"),
+                t!("navigation.experiment.description"),
+                switch(p, "new-navigation-switch", st.new_navigation.enabled)
+                    .on_press_tx(|s: &mut H, tx: &mut Tx| toggle_new_navigation(s, tx)),
+            ),
+        ));
+    }
+    if !new_nav_on {
+        rows.extend([
         (
             "settings-tab-groups",
             setting(
@@ -64,6 +113,9 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
                 organize(s, p),
             ),
         ),
+        ]);
+    }
+    rows.extend([
         (
             "settings-question-composer",
             setting(
@@ -72,6 +124,16 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
                 t!("settings.experimental.row.questionComposer.title"),
                 t!("settings.experimental.row.questionComposer.description"),
                 switch(p, "question-composer-switch", st.question_composer()).on_press(|s: &mut H| toggle_question_composer(s)),
+            ),
+        ),
+        (
+            "settings-new-code-mode-timeline",
+            setting(
+                p,
+                "settings-new-code-mode-timeline",
+                t!("settings.experimental.row.newCodeModeTimeline.title"),
+                t!("settings.experimental.row.newCodeModeTimeline.description"),
+                switch(p, "new-code-mode-timeline-switch", st.new_code_mode_timeline()).on_press(|s: &mut H| toggle_new_code_mode_timeline(s)),
             ),
         ),
         (
@@ -84,7 +146,27 @@ pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
                 switch(p, "smooth-timeline-switch", st.smooth_timeline()).on_press(|s: &mut H| toggle_smooth_timeline(s)),
             ),
         ),
-    ];
+        (
+            "settings-readability",
+            setting(
+                p,
+                "settings-readability",
+                t!("rune.settings.experimental.row.readability.title"),
+                t!("rune.settings.experimental.row.readability.description"),
+                switch(p, "readability-switch", st.readability()).on_press(|s: &mut H| toggle_readability(s)),
+            ),
+        ),
+        (
+            "settings-snooze-tabs",
+            setting(
+                p,
+                "settings-snooze-tabs",
+                t!("rune.settings.experimental.row.snoozeTabs.title"),
+                t!("rune.settings.experimental.row.snoozeTabs.description"),
+                switch(p, "snooze-tabs-switch", st.snooze_tabs()).on_press(|s: &mut H| toggle_snooze_tabs(s)),
+            ),
+        ),
+    ]);
     if !crate::question_composer_available() {
         rows.retain(|(id, _)| *id != "settings-question-composer");
     }

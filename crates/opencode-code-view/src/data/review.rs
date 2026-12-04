@@ -2,6 +2,7 @@
 //! depth-first directory-first path sorting (`review/kinds.ts`), and file filtering.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use opencode_kit::client::Server;
 use opencode_kit::wire_error::WireError;
@@ -446,21 +447,44 @@ pub fn fetch_live_vcs(server: &Server, directory: &str) -> Option<FetchedVcs> {
         .as_str()
         .or_else(|| vcs_val["provider"].as_str());
     // Before the server's first read of the repository `/api/vcs` has neither: the project list
-    // says whether the folder has version control (Desktop's `!project.vcs`).
+    // or resolved `/api/location` `project.vcs` says whether the folder (including a cold Git
+    // worktree outside `project.canonical`) has version control
+    // (`packages/gui-plugins/src/review/model.ts:229-231`).
+    let known_vcs = opencode_kit::project::directory_vcs(directory).or_else(|| {
+        if provider.is_some() || branch_current.is_some() {
+            return Some(true);
+        }
+        let loc_val = server.get(&format!("/api/location?{loc}")).ok()?;
+        let data = loc_val.get("data").unwrap_or(&loc_val);
+        let project = &data["project"];
+        let has_vcs = project["vcs"].as_str().is_some_and(|v| !v.is_empty())
+            || project["canonical"]
+                .as_str()
+                .and_then(opencode_kit::project::directory_vcs)
+                .unwrap_or(false)
+            || project["id"]
+                .as_str()
+                .is_some_and(opencode_kit::project::project_git);
+        opencode_kit::project::record_directory_vcs(directory, has_vcs);
+        Some(has_vcs)
+    });
     let lacks_provider = provider.is_none()
         && branch_current.is_none()
-        && opencode_kit::project::directory_vcs(directory) != Some(true);
+        && known_vcs != Some(true);
     Some(FetchedVcs { branch_current, branch_default, lacks_provider })
 }
+
+/// Matches `REVIEW_DIFF_TIMEOUT_MS = 30_000` (`packages/gui-plugins/src/review/model.ts`).
+const REVIEW_DIFF_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Fetches and prepares only the diff list (`/api/vcs/diff` or `/api/session/:id/diff`),
 /// without blocking on `/api/vcs`.
 pub fn fetch_live_diff_only(server: &Server, spec: ReviewFetchSpec) -> FetchedDiffs {
     let loc = format!("location%5Bdirectory%5D={}", encode_uri_component(&spec.directory));
     let raw_diff = match spec.mode {
-        ChangeMode::Turn => server.get(&format!("/api/session/{}/diff", encode_uri_component(&spec.session_id))),
-        ChangeMode::Branch => server.get(&format!("/api/vcs/diff?{loc}&mode=branch&untracked=folders")),
-        ChangeMode::Git => server.get(&format!("/api/vcs/diff?{loc}&mode=working&untracked=folders")),
+        ChangeMode::Turn => server.get_within(&format!("/api/session/{}/diff", encode_uri_component(&spec.session_id)), REVIEW_DIFF_TIMEOUT),
+        ChangeMode::Branch => server.get_within(&format!("/api/vcs/diff?{loc}&mode=branch&untracked=folders"), REVIEW_DIFF_TIMEOUT),
+        ChangeMode::Git => server.get_within(&format!("/api/vcs/diff?{loc}&mode=working&untracked=folders"), REVIEW_DIFF_TIMEOUT),
     };
 
     let changes = raw_diff.map(|v| {

@@ -49,7 +49,7 @@ pub fn all(_app: &App) -> Vec<Contributed> {
 }
 
 /// What sources list changed: checks the health of servers that became ready, and forgets it
-/// for the ones that aren't any more (a Luau source whose list isn't complete keeps it).
+/// for the ones that aren't any more (a plugin source whose list isn't complete keeps it).
 pub fn changed(app: &mut App, tx: &mut Tx) {
     tx.instant();
     let servers = all(app);
@@ -168,6 +168,19 @@ pub fn authenticate(app: &mut App, key: &str, tx: &mut Tx) {
     sync_actions(app);
     let effects = ACTIONS.with_borrow_mut(|a| a.get_mut(key).map(|slot| plugin_server::step(&mut slot.machine, plugin_server::Event::Authenticate { on_connected: None })));
     run_actions(app, key, effects.unwrap_or_default(), tx);
+}
+
+/// Re-authenticates or reconnects a signed-out plugin server `key`: runs `authenticate` when its
+/// machine is waiting on auth, otherwise tries the source's `reconnect` then `connect` handler.
+/// Returns `true` when a plugin handler was invoked.
+pub fn reauthenticate(app: &mut App, key: &str, tx: &mut Tx) -> bool {
+    sync_actions(app);
+    if can_authenticate(key) {
+        authenticate(app, key, tx);
+        return true;
+    }
+    super::server_sources::call(app, key, "reconnect", None, tx)
+        || super::server_sources::call(app, key, "connect", None, tx)
 }
 
 /// Whether plugin server `key` waits for a sign-in it can start, or one is on its way.

@@ -182,7 +182,7 @@ fn indicator(p: &Pal, mark: Indicator) -> El {
         Indicator::Unreachable => dot(crate::widgets::status_ink(p, "failed")),
         Indicator::Unknown => dot(p.icon_faint),
         Indicator::Auth => row().key("lock").w(6.0).h(14.0).center().role("status").label_static(t!("server.status.authentication")).child(icon(&ic::LOCK, 14.0).color(p.icon_muted)),
-        Indicator::Connecting => row().key("loader").w(6.0).h(14.0).center().role("status").label_static(t!("server.status.connecting")).child(session_view::style::activity_ring_sized(p, 12.0)),
+        Indicator::Connecting => row().key("loader").w(6.0).h(14.0).center().role("status").label_static(t!("server.status.connecting")).child(rune_kit::Loader::new().size(12.0).build(crate::palette::kit(p))),
         Indicator::Incompatible => icon(&ic::WARNING, 14.0).key("warning").color(token("icon-warning-base", p.v1_icon_warning)),
     }
 }
@@ -196,7 +196,7 @@ fn authenticate_button(p: &Pal, v: &ServerView) -> El {
     #[allow(deprecated)]
     let mut b = crate::widgets::button(label, rune_kit::ButtonVariant::Neutral).size(rune_kit::ButtonSize::Small);
     if connecting {
-        let ring = session_view::style::activity_ring_sized(p, 14.0);
+        let ring = rune_kit::Loader::new().size(14.0).build(crate::palette::kit(p));
         b = b.disabled(true).label_with(move |font, color| row().gap(6.0).center_y().child(ring).child(text(label).font(font).color(color)));
     } else {
         b = b.on_press_tx(move |s: &mut App, tx: &mut Tx| {
@@ -238,7 +238,7 @@ fn authenticate(s: &mut App, key: &ServerKey, tx: &mut Tx) -> bool {
         }
         // A plugin's server signs in through its plugin (`ServerConnection.authenticate`).
         ServerConn::Plugin { .. } => crate::plugin_host::connect_server(s, key.as_str(), tx),
-        ServerConn::Sidecar { .. } => {}
+        ServerConn::Sidecar { .. } => crate::view::server_unavailable::recover_signed_out(s, key, tx),
     }
     true
 }
@@ -267,7 +267,7 @@ fn open_menu(s: &mut App, key: &ServerKey, tx: &mut Tx) {
         ServerConn::Http { http, .. } => Some(http.url.clone()),
         _ => None,
     };
-    let can_hide = v.conn.builtin() && s.kernel.slots.get(&crate::projects::HOME_STATE).servers.len() > 1;
+    let can_hide = crate::servers::registry::can_hide(s, key);
     let mut menu = Menu::new(t!("settings.section.server"))
         .min_width(160.0)
         .align(Align::End)
@@ -275,7 +275,7 @@ fn open_menu(s: &mut App, key: &ServerKey, tx: &mut Tx) {
         .group(t!("settings.section.server"))
         .item(Item::new("edit", t!("dialog.server.menu.edit")).enabled(http.is_some()));
     if can_hide {
-        menu = menu.item(Item::new("hide", t!("dialog.server.menu.hide")));
+        menu = menu.item(Item::new("hide", t!("server.menu.hide")));
     }
     if http.is_some() {
         menu = menu.separator().item(Item::new("remove", t!("dialog.server.menu.remove")));
@@ -286,7 +286,7 @@ fn open_menu(s: &mut App, key: &ServerKey, tx: &mut Tx) {
         (Some("edit"), Some(url)) => crate::servers::dialog::open(s, Some(url), tx),
         (Some("hide"), _) => {
             tx.instant();
-            home_state::set_hidden(&key, true);
+            s.set_server_hidden_tx(&key, true, tx);
         }
         (Some("remove"), Some(url)) => {
             tx.instant();

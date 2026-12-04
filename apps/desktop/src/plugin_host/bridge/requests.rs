@@ -5,7 +5,7 @@ use std::cell::RefCell;
 
 use opencode_kernel::AppFeedback;
 use rune::Tx;
-use rune_luau::Data;
+use opencode_plugin_runtime::js::{Data, map};
 
 use super::cx::{self, Request};
 use crate::App;
@@ -85,6 +85,8 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
             }
             if key == "review:changes" {
                 crate::plugin_host::native::diff::open_review(app, &sid);
+            } else if key == crate::files::data::OPEN_TAB_KEY {
+                crate::plugin_host::native::files::on_open_picker(app, &sid, background);
             }
         }
         Request::TogglePanel { panel, session, instance, instant } => {
@@ -327,7 +329,7 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
                         if w > 0 && h > 0 && decoded_bytes <= MAX_CLIPBOARD_DECODED_BYTES {
                             let id = app.plugins.shared.images.borrow_mut().add(&plugin, img.png(), 0, 0);
                             if id != 0 {
-                                services::map([
+                                map([
                                     ("image", Data::Integer(i64::from(id))),
                                     ("width", Data::Integer(i64::from(w))),
                                     ("height", Data::Integer(i64::from(h))),
@@ -345,11 +347,40 @@ fn apply(app: &mut App, plugin: &std::rc::Rc<str>, request: Request, tx: &mut Tx
             });
         }
         Request::Notify(req) => crate::plugin_host::services::notifications::deliver(app, plugin, req),
-        Request::Menu { anchor, menu, done } => {
+        Request::Menu { anchor, mut menu, done } => {
+            // `ServerRowItems` (`packages/app/src/servers/registry/row-items.tsx:24-33`, `opencode#67520`):
+            // plugin server rows (WSL, SSH) also offer Show/Hide in their Settings › Servers row menu.
+            let server_row_key = match &anchor {
+                crate::popup::PopupAnchor::Key(k) => k
+                    .strip_prefix("wsl-row-menu-")
+                    .map(|id| opencode_kit::servers::ServerKey::new(format!("wsl:{id}")))
+                    .or_else(|| k.strip_prefix("ssh-row-menu-").map(|id| opencode_kit::servers::ServerKey::new(format!("ssh:{id}")))),
+                _ => None,
+            };
+            if let Some(ref key) = server_row_key {
+                if crate::servers::registry::is_hidden(app, key) {
+                    menu = menu.item(crate::popup::Item::new("__host:server.show", opencode_i18n::t!("server.menu.show")));
+                } else if crate::servers::registry::can_hide(app, key) {
+                    menu = menu.item(crate::popup::Item::new("__host:server.hide", opencode_i18n::t!("server.menu.hide")));
+                }
+            }
             let done = RefCell::new(Some(done));
-            crate::popup::open(app, menu, anchor, tx, move |_: &mut App, picked: Option<&str>, _: &mut Tx| {
+            crate::popup::open(app, menu, anchor, tx, move |app: &mut App, picked: Option<&str>, tx: &mut Tx| {
+                let forwarded = match (picked, &server_row_key) {
+                    (Some("__host:server.show"), Some(key)) => {
+                        tx.instant();
+                        app.set_server_hidden_tx(key, false, tx);
+                        None
+                    }
+                    (Some("__host:server.hide"), Some(key)) => {
+                        tx.instant();
+                        app.set_server_hidden_tx(key, true, tx);
+                        None
+                    }
+                    (other, _) => other,
+                };
                 if let Some(done) = done.borrow_mut().take() {
-                    done.complete(picked.map_or(Data::Nil, |p| Data::String(p.to_owned())));
+                    done.complete(forwarded.map_or(Data::Nil, |p| Data::String(p.to_owned())));
                 }
             });
         }
@@ -576,7 +607,7 @@ pub fn dismiss_dialog(app: &mut App, tx: &mut Tx) {
     close_dialog_overlay(app, tx);
     let found = app.plugins.running().find_map(|(i, p)| (p.half.id == open.plugin).then(|| p.half.contribs.borrow().dialogs.iter().find(|c| c.spec.id == open.id).and_then(|c| c.f("onDismiss").cloned()).map(|f| (i, f))).flatten());
     if let Some((i, f)) = found {
-        super::commands::spawn(app, i, &f, (), tx);
+        super::commands::spawn(app, i, &f, &[], tx);
     }
 }
 

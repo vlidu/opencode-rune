@@ -186,6 +186,10 @@ impl SessionMenuHost for App {
         crate::status_toast::fail(self, title, description);
     }
 
+    fn toast_say(&mut self, title: &str, description: &str) {
+        crate::status_toast::say(self, title, description);
+    }
+
     fn toast_succeed(&mut self, title: &str, description: &str) {
         crate::status_toast::succeed(self, title, description);
     }
@@ -251,10 +255,38 @@ impl SessionMenuHost for App {
     }
 
     fn tab_menu_extra(&self, uid: &str) -> Vec<crate::session_menu::Line> {
-        crate::tabs::groups::tab_menu(self, uid)
+        // Experimental › Snooze tabs adds its submenu after the others.
+        let snooze = crate::tabs::snooze::menu_lines(self, uid);
+        if self.settings.new_navigation_enabled() {
+            let mut out = crate::shell::navigation::groups::tab_menu_lines(self, uid);
+            if let Some(t) = self.tab(uid)
+                && !t.is_draft()
+            {
+                let mut lead = crate::tabs::pins::menu_lines(self, &t.server, &t.id);
+                lead.extend(out);
+                out = lead;
+            }
+            out.extend(snooze);
+            return out;
+        }
+        let mut out = crate::tabs::groups::tab_menu(self, uid);
+        out.extend(snooze);
+        out
     }
 
-    fn run_tab_menu_extra(&mut self, uid: &str, menu_id: &str, _tx: &mut Tx) -> bool {
+    fn run_tab_menu_extra(&mut self, uid: &str, menu_id: &str, tx: &mut Tx) -> bool {
+        if crate::tabs::snooze::run_menu(self, uid, menu_id, tx) {
+            return true;
+        }
+        if self.settings.new_navigation_enabled() {
+            if let Some(t) = self.tab(uid)
+                && !t.is_draft()
+                && crate::tabs::pins::run_menu(self, &t.server.clone(), &t.id.clone(), menu_id)
+            {
+                return true;
+            }
+            return crate::shell::navigation::groups::run_tab_menu(self, uid, menu_id);
+        }
         crate::tabs::groups::run_tab_menu(self, uid, menu_id)
     }
 
@@ -323,6 +355,7 @@ impl SessionMenuHost for App {
         let open_gone = matches!(&*self.route, Route::Session { id: open, server: on } if on == server && (gone.contains(open) || gone.iter().any(|g| g == self.root_of(open))));
         self.tabs.retain(|t| t.is_draft() || t.server != *server || !gone.contains(&t.id));
         self.gestures.closed.remove(|id| gone.iter().any(|g| g == id));
+        crate::tabs::snooze::forget(self, server, gone);
         if open_gone {
             if let Some(next) = self.pick_inbox_successor(server, gone) {
                 self.open_inbox_session(&next, tx);
@@ -437,7 +470,10 @@ impl Feature<App> for SessionMenuFeature {
                 generate_title::set_title(s, &id, words);
             })
             .bind_id(Bind::Rename.id())
-            .when(App::in_root_session),
+            .when(|s| {
+                let menus = s.kernel.slots.get(&MENUS);
+                s.open_root_session().is_some_and(|id| menus.renaming().is_none() && !menus.generating(crate::servers::runtime::active(s), &id))
+            }),
         );
         builder.add_command(
             CommandEntry::<App>::from_key(

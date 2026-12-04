@@ -5,6 +5,33 @@ use crate::entries::{Action, Entry, Listed, MATCHES, RECENT, RECENT_SESSIONS, pr
 use crate::search_index::{self, Scope};
 use crate::{SwitcherHost, SwitcherMode, is_automation, title_of};
 
+/// Parses a direct session ID query (raw `ses_...` or `@session:ses_...`) for command-palette
+/// and session-search lookup inputs (`packages/util/src/session-mention.ts::parseSessionID`,
+/// `opencode#67779`).
+pub fn parse_session_id(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("@session:") {
+        if let Some(suffix) = rest.strip_prefix("ses_")
+            && suffix.len() == 26
+            && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Some(rest);
+        }
+        return None;
+    }
+    // Deliberate safety guard beyond official `parseSessionID`: also reject URI path/query/fragment delimiters.
+    if trimmed.len() > 20
+        && trimmed.starts_with("ses_")
+        && !trimmed.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+    {
+        return Some(trimmed);
+    }
+    None
+}
+
 /// The palette's sessions for `q`: the loaded roots from the shared index
 /// (`search_index`), and the sessions the server found that aren't loaded, in one
 /// order (score, then newest); a session in both shows its newer copy. `listed`: which of them,
@@ -24,17 +51,40 @@ pub(crate) fn session_matches(host: &dyn SwitcherHost, q: &str, group: &'static 
     for (score, updated, id) in search_index::find_sessions(host, scope, q, limit) {
         let Some(s) = search_index::search_session(host, &id) else { continue };
         let s = sw.loaded.iter().find(|x| x.id == s.id && x.updated >= s.updated).unwrap_or(s);
+        // The newer copy may be listed otherwise now (unarchived from its row, or archived).
+        if !titles && !listed.has(s.archived.is_some()) {
+            continue;
+        }
         hits.push((score, updated, s));
     }
+    let needle = q.trim().to_lowercase();
+    let exact_id = crate::parse_session_id(q);
+    // Match loaded and host-known sessions by session ID (including exact archived or subagent IDs,
+    // `shell/commands/palette.ts:345,412-416`, `opencode#67779`).
+    if !needle.is_empty() {
+        for s in sw.loaded.iter().chain(host.sessions().iter()) {
+            let exact = exact_id == Some(s.id.as_str());
+            if !(exact || (s.parent.is_none() && listed.has(s.archived.is_some()) && s.id.to_lowercase().contains(&needle))) {
+                continue;
+            }
+            if !hits.iter().any(|(_, _, h)| h.id == s.id) {
+                let score = if exact { i32::MAX } else { 0 };
+                hits.push((score, host.session_active_ms(s), s));
+            }
+        }
+    }
     // The server's finds are few: ranked here, against the same scores.
-    let found: Vec<&SessionInfo> = sw.loaded.iter().filter(|s| listed.has(s.archived.is_some()) && search_index::search_session(host, &s.id).is_none()).collect();
+    let found: Vec<&SessionInfo> = sw
+        .loaded
+        .iter()
+        .filter(|s| listed.has(s.archived.is_some()) && search_index::search_session(host, &s.id).is_none() && !hits.iter().any(|(_, _, h)| h.id == s.id))
+        .collect();
     if !found.is_empty() {
-        if q.trim().is_empty() {
+        if needle.is_empty() {
             hits.extend(found.iter().filter(|s| !is_automation(&s.title)).map(|s| (0, host.session_active_ms(s), *s)));
         } else {
             let mut arena = SearchArena::default();
             for s in &found {
-                // Titles only, as the server matched them (`title LIKE`).
                 arena.push(&title_of(s));
             }
             let context = |i: usize| Some((0, host.session_active_ms(found[i])));

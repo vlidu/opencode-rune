@@ -40,6 +40,10 @@ impl PickerHost for App {
         let Route::Session { id, .. } = &*self.route else { return None };
         self.session(id).map(|i| Selection { model: i.model.clone(), agent: i.agent.clone(), effort: Effort::Chosen })
     }
+    fn picker_reverted(&self) -> bool {
+        let Route::Session { id, .. } = &*self.route else { return false };
+        self.session(id).and_then(|i| i.revert.as_ref()).is_some()
+    }
     /// Desktop's order, not another session's model: a server with no sessions still names one.
     fn picker_fallback_model(&self) -> Option<ModelRef> {
         self.composer_ext.pickers.fallback_model()
@@ -71,6 +75,17 @@ impl PickerHost for App {
         if self.live() && (self.composer_ext.pickers.models.is_empty() || (!selected.id.is_empty()
             && !self.composer_ext.pickers.models.iter().any(|m| m.id == selected.id && m.provider == selected.provider))) {
             crate::connect::picker_reads::refresh(self);
+        } else {
+            crate::connect::picker_reads::ensure_active(
+                self,
+                &[
+                    crate::connect::PickerList::Providers,
+                    crate::connect::PickerList::Config,
+                    crate::connect::PickerList::Models,
+                ],
+                true,
+                tx,
+            );
         }
     }
     fn picker_agent_opening(&mut self, tx: &mut Tx) {
@@ -89,24 +104,20 @@ impl PickerHost for App {
             Route::Session { id, .. } => self.session(id).map(|s| s.directory.as_str()).filter(|d| !d.is_empty()),
             _ => Some(self.draft_dir()).filter(|d| !d.is_empty()),
         };
-        let accounts = self
-            .integrations(dir)
-            .and_then(|list| list.iter().find(|i| i.id == CONSOLE_INTEGRATION))
-            .map(|i| {
-                let creds = i.accounts();
-                if creds.first().is_some_and(|c| c.method == "oauth") {
-                    creds
-                        .into_iter()
-                        .filter(|c| c.method == "oauth")
-                        .map(|c| WorkspaceAccount { id: c.id.clone(), label: c.label.clone() })
-                        .collect()
-                } else {
-                    Vec::new()
-                }
-            })
-            .unwrap_or_default();
+        let creds = self.integrations(dir)?.iter().find(|i| i.id == CONSOLE_INTEGRATION)?.accounts();
+        let active = creds.first()?;
+        let workspace = active.label.clone();
+        let accounts = if active.method == "oauth" {
+            creds
+                .iter()
+                .filter(|c| c.method == "oauth")
+                .map(|c| WorkspaceAccount { id: c.id.clone(), label: c.label.clone() })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Some(WorkspaceHeaderInfo {
-            workspace: group.workspace.clone(),
+            workspace,
             accounts,
             has_go: group.has_go(),
             go_usage: self.plugins.go_usage(),
@@ -215,9 +226,16 @@ impl App {
     /// session follows changes made elsewhere. A picker records the agent a session leaves
     /// unnamed, so both sides compare through the same default.
     pub fn selected_landed(&mut self, sid: &str, confirmed: &Selection) {
+        if !confirmed.model.id.is_empty() {
+            self.composer_ext.pickers.confirm_switched(sid, &confirmed.model);
+        }
+        let show_agent = self.settings.show_agent || self.session(sid).is_some_and(|s| s.parent.is_some());
         let pickers = &self.composer_ext.pickers;
-        let agent = pickers.effective_agent(&confirmed.agent);
-        let landed = pickers.selections.get(sid).is_some_and(|held| held.agent == agent && held.model == confirmed.model);
+        let agent = pickers.effective_agent(&confirmed.agent, show_agent);
+        let landed = pickers.selections.get(sid).is_some_and(|held| {
+            let resolved = pickers.resolve_selection(held.clone(), false);
+            resolved.agent == agent && same_model(&resolved.model, &confirmed.model)
+        });
         if landed {
             self.composer_ext.pickers.selections.remove(sid);
             saved::save(self, sid);
@@ -230,6 +248,20 @@ impl App {
         let scope = self.picker_scope();
         let pick = self.composer_ext.pickers.selections.submitted(&scope, prompt.agent.as_deref(), prompt.model.as_ref());
         self.kernel.slots.get_or_default(&SENT_PICKS).record(id, &scope, pick);
+        self.note_switched(&scope, prompt);
+    }
+
+    /// Records a non-queued model switch sent for `session` so rapid sends ahead of SSE echo still
+    /// re-switch when the user picks back to the previously confirmed model (`submit.ts` `switched`).
+    pub(crate) fn note_switched(&mut self, session: &str, prompt: &Prompt) {
+        if prompt.delivery == Some(opencode_kit::model::Delivery::Queue) {
+            return;
+        }
+        if let Some(model) = &prompt.model
+            && matches!(*self.route, Route::Session { .. })
+        {
+            self.composer_ext.pickers.note_switched(session, model.clone());
+        }
     }
 
     /// The server has a prompt this window sent with a pick: the session runs with that edit, so

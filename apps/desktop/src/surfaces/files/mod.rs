@@ -314,6 +314,10 @@ impl FilesHost for App {
         App::close_side_tab(self, tab_key, tx);
     }
 
+    fn set_file_filter(&mut self, query: &str, focus: bool) {
+        crate::plugin_host::native::files::sync_picker_filter(self, query, focus);
+    }
+
     fn side_quiet_clear(&mut self) {
         if self.kernel.slots.get(&crate::panels::SIDE).focus.is_quiet() {
             self.kernel.slots.get_mut(&crate::panels::SIDE).focus.wake();
@@ -346,6 +350,10 @@ impl FilesHost for App {
 
     fn opens_as_page(&self, path: &str) -> bool {
         App::opens_as_page_for_session(self, self.active_session_id(), path)
+    }
+
+    fn can_preview_in_browser(&self, sid: &str) -> bool {
+        App::can_preview_in_browser_for_session(self, Some(sid))
     }
 
     fn open_workspace_preview(&mut self, sid: &str, rel_path: &str, tx: &mut Tx) {
