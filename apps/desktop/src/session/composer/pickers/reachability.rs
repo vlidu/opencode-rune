@@ -136,3 +136,21 @@ pub(crate) fn up(s: &App, provider: &str) -> Option<bool> {
     let key = if r.local.contains(provider) { provider } else { CLOUD };
     r.known.get(key).copied()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_engine_probe_routes_through_localhost_1055() {
+        let agent = agent_config(true).build();
+        let proxy = agent.proxy().expect("local probe must carry the proxy");
+        assert!(proxy.to_string().contains("localhost:1055"), "proxy was {}", proxy);
+    }
+
+    #[test]
+    fn cloud_probe_stays_direct() {
+        let agent = agent_config(false).build();
+        assert!(agent.proxy().is_none(), "internet probe must not carry the proxy");
+    }
+}
