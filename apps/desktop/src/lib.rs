@@ -56,6 +56,7 @@ fn commit_pages_on_demand() {}
 #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
 #[allow(unsafe_code)]
 pub(crate) fn collect_thread_heap() {
+    #[link(name = "mimalloc", kind = "static")]
     unsafe extern "C" {
         fn mi_collect(force: bool);
     }

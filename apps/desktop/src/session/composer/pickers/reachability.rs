@@ -15,6 +15,9 @@ const CLOUD: &str = "";
 // ponytail: one host stands for every cloud provider; probe each provider's own API if that ever misleads.
 const CLOUD_URL: &str = "https://api.anthropic.com";
 const TIMEOUT: Duration = Duration::from_millis(1500);
+/// Tailscale outbound proxy: with tailscaled on userspace-networking there is
+/// no TUN interface, so direct tailnet connections expire.
+const PROXY: &str = "http://localhost:1055";
 /// Between rounds, so the composer's dot follows an engine started or stopped meanwhile.
 const EVERY: Duration = Duration::from_secs(20);
 
@@ -60,9 +63,23 @@ fn step(r: &mut Reach, event: Event) {
 }
 
 /// Any HTTP answer, even an error status, means the server is there.
-fn answers(url: &str) -> bool {
-    let agent: ureq::Agent = net_trust::agent_config().timeout_global(Some(TIMEOUT)).http_status_as_error(false).build().into();
+fn answers(url: &str, use_proxy: bool) -> bool {
+    let agent: ureq::Agent = agent_config(use_proxy).build().into();
     agent.get(url).call().is_ok()
+}
+
+/// Local engines are behind tailscaled userspace-networking (no TUN, direct
+/// connections expire): their probes route through the outbound proxy. The
+/// internet-facing cloud probe stays direct.
+fn agent_config(use_proxy: bool) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    // Start with no proxy: the cloud probe answers from the internet, never from the tailnet
+    // outbound proxy (the environment may set one). Local engines get it explicitly below.
+    let builder = net_trust::agent_config().proxy(None).timeout_global(Some(TIMEOUT)).http_status_as_error(false);
+    if use_proxy {
+        builder.proxy(Some(ureq::Proxy::new(PROXY).expect("PROXY is a valid URL")))
+    } else {
+        builder
+    }
 }
 
 /// Starts a round of checks; called when the model picker opens.
@@ -75,8 +92,9 @@ pub(crate) fn open(s: &mut App) {
     jobs.push((CLOUD.to_owned(), CLOUD_URL.to_owned()));
     for (provider, url) in jobs {
         let (tx, waker) = (tx.clone(), waker.clone());
+        let use_proxy = provider != CLOUD;
         std::thread::spawn(move || {
-            tx.send((provider, answers(&url))).ok();
+            tx.send((provider, answers(&url, use_proxy))).ok();
             if let Some(waker) = waker {
                 waker();
             }
@@ -145,7 +163,8 @@ mod tests {
     fn local_engine_probe_routes_through_localhost_1055() {
         let agent = agent_config(true).build();
         let proxy = agent.proxy().expect("local probe must carry the proxy");
-        assert!(proxy.to_string().contains("localhost:1055"), "proxy was {}", proxy);
+        assert_eq!(proxy.host(), "localhost");
+        assert_eq!(proxy.port(), 1055);
     }
 
     #[test]
