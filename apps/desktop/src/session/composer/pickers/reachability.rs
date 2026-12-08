@@ -62,10 +62,11 @@ fn step(r: &mut Reach, event: Event) {
     }
 }
 
-/// Any HTTP answer, even an error status, means the server is there.
+/// A 2xx answer means the engine is there; 4xx/5xx (e.g. the proxy's 502 for
+/// a stopped engine) and any connection failure count as down.
 fn answers(url: &str, use_proxy: bool) -> bool {
     let agent: ureq::Agent = agent_config(use_proxy).build().into();
-    agent.get(url).call().is_ok()
+    agent.get(url).call().map(|r| (200..300).contains(&r.status().as_u16())).unwrap_or(false)
 }
 
 /// Local engines are behind tailscaled userspace-networking (no TUN, direct
